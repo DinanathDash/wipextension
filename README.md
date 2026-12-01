@@ -1,45 +1,51 @@
 # Wipextension
 
-Wipextension is a droplet for [Droppy](https://getdroppy.app) that safely locks your keyboard, dims your built-in screen, and blocks built-in trackpad input so you can clean your Mac without unintended keystrokes or clicks.
+Wipextension is a droplet for [Droppy](https://getdroppy.app) that safely locks your keyboard, blocks built-in trackpad input, and blacks out your displays so you can clean your Mac without unintended keystrokes or clicks.
 
 ## Features
 
-- **Multi-Mode Cleaning:** Clean your keyboard, display, or both.
-- **Built-in Screen Dimming:** Automatically dims the built-in display to 0% brightness so dust and smudges are easy to wipe, and restores your previous brightness level when done.
-- **Trackpad Lock Option:** Blocks built-in trackpad input while keeping external USB and Bluetooth mice active.
-- **Minute Tape Timer:** High-precision 1–30 minute scrollable tick tape scrubber to set your cleaning duration.
-- **Safety Net:** Automatically unlocks when your Mac goes to sleep or the screen locks.
-- **Live Activity Integration:** Visual confirmation in the Dynamic Island while cleaning is active.
+- **Multi-mode cleaning:** Clean your keyboard, displays, or both.
+- **Full-screen black display overlays:** Blacks out all connected displays (both built-in and external monitors) with an unobtrusive unlock prompt so smudges and dust are easy to see and wipe. Display-only mode works without Accessibility permission.
+- **Optional built-in trackpad lock:** Blocks built-in trackpad gestures and clicks while keeping external USB and Bluetooth mice active.
+- **Full top-row key blocking:** Blocks standard keys as well as media, volume, brightness, Spotlight, Dictation, and Mission Control keys during keyboard cleaning.
+- **Minute tape timer:** 1–30 minute scrollable tick tape scrubber to dial in your cleaning duration with haptic detent feedback.
+- **Safety nets & emergency exit:** Press **Escape (`⎋`) 5 times rapidly** at any time to unlock immediately—even if no global shortcut is configured. Also unlocks automatically on system sleep or screen lock.
+- **Live Activity & HUD cards:** Shows live countdown and unlock hints across the shelf widget (solo running HUD strip and paired centered controls), Dynamic Island, and Droppy HUD cards.
+- **AI / MCP tools:** Exposes `start_cleaning` (requires confirmation), `stop_cleaning`, and `get_status` for MCP-connected assistants.
 
 ## Usage
 
 1. Open Droppy and add the Wipextension widget to your shelf.
-2. Select your cleaning mode (Keyboard, Display, or Both) and scroll to set your desired cleaning duration (1–30 mins).
-3. Click **Start Cleaning** or use your configured global shortcut to begin cleaning.
+2. Pick your cleaning mode (**Keyboard**, **Display**, or **Keyboard & Display**) and scroll the tape to set a duration (1–30 minutes).
+3. Click **Start cleaning** or press your configured global shortcut (`⌃⌘⎋` by default).
 4. Clean your Mac!
-5. Click **Stop Cleaning**, press your unlock shortcut, or wait for the countdown to unlock.
+5. Click **Stop cleaning**, press your unlock shortcut, press **Escape (`⎋`) 5 times rapidly**, or let the countdown finish.
 
 ## The surfaces
 
 | Surface | Protocol |
 | --- | --- |
-| Shelf widget | `ShelfWidgetProviding` |
-| Live activity, compact and expanded | `LiveActivityProviding` |
+| Shelf widget | `ShelfWidgetProviding`, `ShelfWidgetDynamicLayoutProviding` |
+| Live activity (compact & companion) | `LiveActivityProviding` |
 | Settings pane | `SettingsPaneProviding` |
+| MCP tools | `MCPToolProviding` |
 
 ## Repository layout
 
 ```
 Sources/Wipextension/           the droplet's code
-Wipextension.icon/              the app icon artwork
-Assets/                         bundled assets (like Creator.png)
+Assets/                         bundled assets (Creator.png, Legal/)
+CHANGELOG.md                    release history
+NOTICE.md                       attributions and design credits
+LICENSE                         MIT licence
+Package.swift                   Swift package manifest
 droplet.json                    the manifest
 ```
 
-## Credits & Acknowledgements
+## Notices
 
 - **Stay Awake by Jordy Spruit:** The minute tape scrubber and velocity energy model adapt the design language and mechanics of Droppy's Stay Awake timer, provided by Jordy Spruit with permission. Learn more at [Droppy](https://getdroppy.app).
-- See [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) for full attribution.
+- See [NOTICE.md](NOTICE.md) for full attribution.
 
 ## Licence
 

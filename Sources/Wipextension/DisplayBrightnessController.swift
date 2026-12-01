@@ -1,79 +1,182 @@
+// droppykit-lint: allow-file own-window: unobtrusive borderless non-activating black cleaning overlay panels shown over each display only while display cleaning is active, covering both built-in and external monitors without private DisplayServices APIs; closed in stopCleaning() and deactivate().
 //
 //  DisplayBrightnessController.swift
 //  Wipextension
 //
-// droppykit-lint: allow-file private-api: dims the built-in display via DisplayServices during cleaning session
 
 import AppKit
-import CoreGraphics
-import Foundation
+import Carbon.HIToolbox
+@_weakLinked import DroppyKit
+import SwiftUI
 
-/// Manages hardware display brightness for the built-in display.
-///
-/// Uses macOS's private `DisplayServices` framework to query and adjust the
-/// physical backlight brightness on Apple displays. Only targets built-in
-/// displays (MacBook screens), leaving external monitors fully operational.
+/// Presents unobtrusive full-screen black cleaning overlay panels on all displays
+/// (built-in and external) while display cleaning is active.
 @MainActor
 final class DisplayBrightnessController {
-    private typealias GetBrightnessFunc = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
-    private typealias SetBrightnessFunc = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private var panels: [CleaningOverlayPanel] = []
+    private var screenObserver: NSObjectProtocol?
+    private var currentUnlockHint: String = ""
+    private var currentAllowsEscapeKey: Bool = false
+    private var currentOnStop: (@MainActor () -> Void)?
 
-    private var getBrightness: GetBrightnessFunc?
-    private var setBrightness: SetBrightnessFunc?
-    nonisolated(unsafe) private var frameworkHandle: UnsafeMutableRawPointer?
+    func showCleaningOverlays(
+        unlockHint: String,
+        allowsEscapeKey: Bool,
+        onStop: @escaping @MainActor () -> Void
+    ) {
+        currentUnlockHint = unlockHint
+        currentAllowsEscapeKey = allowsEscapeKey
+        currentOnStop = onStop
 
-    /// Cached original brightness levels keyed by display ID.
-    private var cachedBrightness: [CGDirectDisplayID: Float] = [:]
+        rebuildPanels()
 
-    init() {
-        let path = "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
-        if let handle = dlopen(path, RTLD_LAZY) {
-            self.frameworkHandle = handle
-            if let getSym = dlsym(handle, "DisplayServicesGetBrightness") {
-                self.getBrightness = unsafeBitCast(getSym, to: GetBrightnessFunc.self)
-            }
-            if let setSym = dlsym(handle, "DisplayServicesSetBrightness") {
-                self.setBrightness = unsafeBitCast(setSym, to: SetBrightnessFunc.self)
-            }
-        }
-    }
-
-    deinit {
-        if let handle = frameworkHandle {
-            dlclose(handle)
-        }
-    }
-
-    /// Dims only the built-in display to 0.0 brightness, caching its prior level.
-    func dimBuiltInToZero() {
-        guard let getBrightness = getBrightness, let setBrightness = setBrightness else { return }
-
-        for screen in NSScreen.screens {
-            let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGMainDisplayID()
-            // Only dim built-in screens
-            guard CGDisplayIsBuiltin(displayID) != 0 else { continue }
-
-            var current: Float = 0.5
-            if getBrightness(displayID, &current) == 0 {
-                // If not already cached, store the user's brightness
-                if cachedBrightness[displayID] == nil {
-                    cachedBrightness[displayID] = current
+        if screenObserver == nil {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentOnStop != nil else { return }
+                    self.rebuildPanels()
                 }
-                _ = setBrightness(displayID, 0.0)
             }
         }
     }
 
-    /// Restores the built-in display's brightness to its cached level.
-    func restoreBrightness() {
-        guard let setBrightness = setBrightness else {
-            cachedBrightness.removeAll()
+    func hideOverlays() {
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenObserver = nil
+        }
+        teardownPanels()
+        currentUnlockHint = ""
+        currentAllowsEscapeKey = false
+        currentOnStop = nil
+    }
+
+    private func teardownPanels() {
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            panel.close()
+        }
+        panels.removeAll(keepingCapacity: false)
+    }
+
+    private func rebuildPanels() {
+        teardownPanels()
+
+        let screens = NSScreen.screens
+        for (index, screen) in screens.enumerated() {
+            let panel = CleaningOverlayPanel(
+                contentRect: screen.frame,
+                allowsEscapeKey: currentAllowsEscapeKey,
+                onEscapeUnlock: { [weak self] in
+                    self?.currentOnStop?()
+                }
+            )
+            panel.setFrame(screen.frame, display: true)
+
+            let overlayView = CleaningOverlayView(
+                unlockHint: currentUnlockHint,
+                showPrompt: index == 0,
+                onStop: { [weak self] in
+                    self?.currentOnStop?()
+                }
+            )
+            panel.contentView = NSHostingView(rootView: overlayView)
+
+            if currentAllowsEscapeKey && index == 0 {
+                panel.makeKeyAndOrderFront(nil)
+            } else {
+                panel.orderFrontRegardless()
+            }
+            panels.append(panel)
+        }
+    }
+}
+
+private final class CleaningOverlayPanel: NSPanel {
+    private let allowsEscapeKey: Bool
+    private let onEscapeUnlock: @MainActor () -> Void
+    private var escapePressTimestamps: [UInt64] = []
+
+    init(
+        contentRect: NSRect,
+        allowsEscapeKey: Bool,
+        onEscapeUnlock: @escaping @MainActor () -> Void
+    ) {
+        self.allowsEscapeKey = allowsEscapeKey
+        self.onEscapeUnlock = onEscapeUnlock
+
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        isReleasedWhenClosed = false
+        isOpaque = true
+        backgroundColor = .black
+        hasShadow = false
+        hidesOnDeactivate = false
+        level = .screenSaver
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        ignoresMouseEvents = false
+        isMovable = false
+    }
+
+    override var canBecomeKey: Bool { allowsEscapeKey }
+    override var canBecomeMain: Bool { false }
+
+    override func keyDown(with event: NSEvent) {
+        guard allowsEscapeKey,
+              event.keyCode == UInt16(kVK_Escape),
+              !event.isARepeat
+        else {
             return
         }
 
-        for (displayID, original) in cachedBrightness {
-            _ = setBrightness(displayID, max(0.05, original))
+        let now = DispatchTime.now().uptimeNanoseconds
+        let windowNs: UInt64 = 2_000_000_000
+        escapePressTimestamps.removeAll { now - $0 > windowNs }
+        escapePressTimestamps.append(now)
+
+        if escapePressTimestamps.count >= 5 {
+            escapePressTimestamps.removeAll()
+            onEscapeUnlock()
         }
-        cachedBrightness.removeAll()
+    }
+}
+
+private struct CleaningOverlayView: View {
+    let unlockHint: String
+    let showPrompt: Bool
+    let onStop: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black
+                .ignoresSafeArea()
+
+            if showPrompt {
+                HStack(spacing: 12) {
+                    Image(systemName: "display")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Display cleaning active · \(unlockHint)")
+                        .font(.system(size: 12, weight: .medium))
+
+                    Button("Stop cleaning", action: onStop)
+                        .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                        .opacity(0.6)
+                }
+                .foregroundStyle(Color.white.opacity(0.32))
+                .padding(.bottom, 36)
+                .environment(\.colorScheme, .dark)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

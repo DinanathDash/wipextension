@@ -1,21 +1,23 @@
 {
   "id": "wipextension",
   "name": "Wipextension",
-  "version": "1.2.0",
+  "version": "1.1.0",
   "summary": "Clean your Mac's screen, keyboard, and trackpad safely.",
-  "description": "Block keyboard input, lock built-in trackpad gestures, and dim your screen brightness to zero so you can wipe and clean your Mac safely.",
+  "description": "Block keyboard input, lock built-in trackpad gestures, and black out your displays so you can wipe and clean your Mac safely.",
   "category": "Productivity",
   "kit": {
     "abi": 1,
-    "minAPI": "1.27.0"
+    "minAPI": "1.26.0"
   },
-  "minAppVersion": "16.0.1",
-  "minMacOS": "26.0",
+  "minAppVersion": "16.2.2",
   "capabilities": [
     "global-shortcuts",
     "accessibility",
     "hud"
   ],
+  "capabilityReasons": {
+    "accessibility": "Temporarily intercepts keyboard, media keys, and built-in trackpad input while a cleaning session is active so accidental presses and clicks are ignored."
+  },
   "surfaces": [
     "shelf-widget",
     "live-activity",

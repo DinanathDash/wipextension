@@ -22,12 +22,28 @@ public enum CleaningMode: String, CaseIterable, Identifiable, Codable, Sendable 
         }
     }
 
+    public var shortTitle: String {
+        switch self {
+        case .keyboard: return "Keyboard"
+        case .display: return "Display"
+        case .both: return "Both"
+        }
+    }
+
     public var icon: String {
         switch self {
-        case .keyboard: return "keyboard"
+        case .keyboard: return "keyboard.fill"
         case .display: return "display"
         case .both: return "macbook"
         }
+    }
+
+    public var locksKeyboard: Bool {
+        self == .keyboard || self == .both
+    }
+
+    public var dimsDisplay: Bool {
+        self == .display || self == .both
     }
 
     /// Distinct signature accent color for each mode.
@@ -56,9 +72,9 @@ public enum CleaningMode: String, CaseIterable, Identifiable, Codable, Sendable 
         case .keyboard:
             return "Keyboard will be locked"
         case .display:
-            return "Display will be locked"
+            return "Displays will be dimmed"
         case .both:
-            return "Keyboard & Display\n both will be locked"
+            return "Keyboard locked\nDisplays dimmed"
         }
     }
 

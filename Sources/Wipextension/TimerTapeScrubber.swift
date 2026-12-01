@@ -25,7 +25,7 @@
 
 import AppKit
 import SwiftUI
-import DroppyKit
+@_weakLinked import DroppyKit
 
 struct TimerTapeScrubber: View {
     @Binding var selectedMinutes: Int
@@ -47,6 +47,7 @@ struct TimerTapeScrubber: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.dropletWidgetIsVisible) private var isWidgetVisible
 
     /// Mirrored tape: ticks ascend toward the left and pointer input is
     /// flipped into leading-relative tape space (see the file header).
@@ -138,15 +139,15 @@ struct TimerTapeScrubber: View {
 
     // MARK: - Metrics
 
-    private var tickSpacing: CGFloat { compact ? 7 : 9 }
-    private var tickWidth: CGFloat { compact ? 2 : 2.5 }
-    private var tickHeight: CGFloat { compact ? 15 : 20 }
-    private var labelFontSize: CGFloat { compact ? 10.5 : 13 }
+    private var tickSpacing: CGFloat { compact ? 8 : 9 }
+    private var tickWidth: CGFloat { 2.5 }
+    private var tickHeight: CGFloat { 20 }
+    private var labelFontSize: CGFloat { 13 }
     private var labelRowHeight: CGFloat { ceil(labelFontSize * 1.2) }
-    private var labelGap: CGFloat { compact ? 3 : 4 }
-    private var pointerGap: CGFloat { compact ? 3 : 4 }
-    private var pointerWidth: CGFloat { compact ? 12 : 15 }
-    private var pointerHeight: CGFloat { compact ? 8 : 10 }
+    private var labelGap: CGFloat { 4 }
+    private var pointerGap: CGFloat { 4 }
+    private var pointerWidth: CGFloat { 15 }
+    private var pointerHeight: CGFloat { 10 }
 
     private var tapeHeight: CGFloat { labelRowHeight + labelGap + tickHeight }
     /// Extra canvas width on each side so the first and last labels can
@@ -157,10 +158,10 @@ struct TimerTapeScrubber: View {
     }
 
     static func height(compact: Bool) -> CGFloat {
-        let labelRow = ceil((compact ? 10.5 : 13) * 1.2)
-        let tick: CGFloat = compact ? 15 : 20
-        let gaps: CGFloat = compact ? 6 : 8
-        let pointer: CGFloat = compact ? 8 : 10
+        let labelRow = ceil(13 * 1.2)
+        let tick: CGFloat = 20
+        let gaps: CGFloat = 8
+        let pointer: CGFloat = 10
         return labelRow + tick + gaps + pointer
     }
 
@@ -212,7 +213,7 @@ struct TimerTapeScrubber: View {
                 // stays anchored at the pointer while the tape slides beneath.
                 // The TimelineView pauses itself the moment the light is idle.
                 if !reduceMotion {
-                    TimelineView(.animation(paused: !glow.isActive)) { timeline in
+                    TimelineView(.animation(paused: !glow.isActive || !isWidgetVisible)) { timeline in
                         ZStack {
                             // The lit region coming alive under the tail: the
                             // ruler's own warm near-white bloom swelling
@@ -260,12 +261,13 @@ struct TimerTapeScrubber: View {
         .onChange(of: selectedMinutes) { _, newValue in
             syncTapeToExternalChange(newValue)
         }
+        .onChange(of: isWidgetVisible) { _, visible in
+            if !visible {
+                stopScrubActivity()
+            }
+        }
         .onDisappear {
-            scrollSnapTask?.cancel()
-            scrollSnapTask = nil
-            glowIdleTask?.cancel()
-            glowIdleTask = nil
-            heat.extinguish()
+            stopScrubActivity()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(String(localized: "Timer duration")))
@@ -415,6 +417,16 @@ struct TimerTapeScrubber: View {
             guard !Task.isCancelled else { return }
             glow.isActive = false
         }
+    }
+
+    private func stopScrubActivity() {
+        scrollSnapTask?.cancel()
+        scrollSnapTask = nil
+        glowIdleTask?.cancel()
+        glowIdleTask = nil
+        dragAnchor = nil
+        glow.isActive = false
+        heat.extinguish()
     }
 
     // MARK: - Value plumbing
@@ -797,6 +809,17 @@ struct TapeScrubberInputCapture: NSViewRepresentable {
             }
             mouseDownX = nil
             didDrag = false
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                if didDrag {
+                    onDragEnded?()
+                }
+                mouseDownX = nil
+                didDrag = false
+            }
         }
     }
 }

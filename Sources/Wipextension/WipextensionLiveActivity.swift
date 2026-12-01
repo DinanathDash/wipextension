@@ -3,7 +3,7 @@
 //  Wipextension
 //
 
-import DroppyKit
+@_weakLinked import DroppyKit
 import SwiftUI
 
 /// Compact leading accessory: Mode icon color-coded as per the active mode during lock and unlock.
@@ -17,11 +17,9 @@ public struct WipextensionCompactLeading: View {
     }
 
     public var body: some View {
-        let shift = context?.roundEndShift(diameter: DroppyLiveActivityMetrics.iconSize) ?? 0
         Image(systemName: droplet.isShowingUnlockConfirmation ? "checkmark.circle.fill" : droplet.mode.icon)
             .font(.system(size: DroppyLiveActivityMetrics.iconSize, weight: .medium))
             .foregroundStyle(droplet.mode.accentColor)
-            .offset(x: -shift)
             .id(droplet.isShowingUnlockConfirmation ? "unlocked" : droplet.mode.rawValue)
             .transition(DroppyTransition.compactContent)
     }
@@ -38,7 +36,6 @@ public struct WipextensionCompactTrailing: View {
     }
 
     public var body: some View {
-        let shift = context?.roundEndShift(diameter: 14) ?? 0
         HStack(spacing: 4) {
             Image(systemName: droplet.isShowingUnlockConfirmation ? "lock.open.fill" : "lock.fill")
                 .font(.system(size: 12, weight: .semibold))
@@ -46,9 +43,9 @@ public struct WipextensionCompactTrailing: View {
                 .id(droplet.isShowingUnlockConfirmation)
                 .transition(DroppyTransition.compactContent)
 
-            if droplet.isCleaning {
-                DroppyCompactClock { _ in
-                    Text(droplet.formattedRemainingTime)
+            if droplet.isCleaning, let endDate = droplet.cleaningEndsAt {
+                DroppyCompactClock { now in
+                    Text(verbatim: Self.formatRemaining(from: now, to: endDate))
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(droplet.mode.accentColor)
@@ -57,11 +54,17 @@ public struct WipextensionCompactTrailing: View {
                 .transition(DroppyTransition.compactContent)
             }
         }
-        .offset(x: shift)
+    }
+
+    private static func formatRemaining(from now: Date, to endDate: Date) -> String {
+        let total = max(0, Int(ceil(endDate.timeIntervalSince(now))))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
     }
 }
 
-/// Companion pill compact mark: Full size mode icon when riding the secondary seat beside another active Live Activity.
+/// Companion pill compact mark: Color-coded icon when riding the secondary seat beside another active Live Activity.
 public struct WipextensionCompanionCompact: View {
     @ObservedObject var droplet: WipextensionDroplet
     var context: CompactLiveActivityContext?
@@ -79,32 +82,9 @@ public struct WipextensionCompanionCompact: View {
             return 24
         }()
         Image(systemName: droplet.isShowingUnlockConfirmation ? "checkmark.circle.fill" : droplet.mode.icon)
-            .font(.system(size: max(14, size * 0.65), weight: .medium))
+            .font(.system(size: max(DroppyLiveActivityMetrics.iconSize, size * 0.65), weight: .medium))
             .foregroundStyle(droplet.mode.accentColor)
             .id(droplet.isShowingUnlockConfirmation ? "unlocked" : droplet.mode.rawValue)
             .transition(DroppyTransition.compactContent)
-    }
-}
-
-/// Companion pill detail: Accordion expanded detail on hover while in the secondary seat.
-public struct WipextensionCompanionDetail: View {
-    @ObservedObject var droplet: WipextensionDroplet
-    let context: LiveActivityContext?
-
-    public init(droplet: WipextensionDroplet, context: LiveActivityContext? = nil) {
-        self.droplet = droplet
-        self.context = context
-    }
-
-    public var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "lock.fill")
-                .font(.system(size: 11, weight: .semibold))
-            Text(droplet.formattedRemainingTime)
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .frame(width: 36, alignment: .trailing)
-        }
-        .foregroundStyle(droplet.mode.accentColor)
     }
 }

@@ -2,15 +2,21 @@
 //  WipextensionWidget.swift
 //  Wipextension
 //
+//
 
 import AppKit
-import DroppyKit
+@_weakLinked import DroppyKit
 import SwiftUI
 
-/// Shelf widget for Wipextension conforming strictly to DroppyKit guidelines.
+/// Shelf widget for Wipextension conforming to DroppyKit guidelines.
 struct WipextensionWidget: View {
     @ObservedObject var droplet: WipextensionDroplet
     let context: ShelfWidgetContext
+
+    nonisolated static let idleSoloContentHeight: CGFloat = 108
+    nonisolated static let idleSplitContentHeight: CGFloat = 96
+    nonisolated static let runningSoloContentHeight: CGFloat = 40
+    nonisolated static let runningHeaderHeight: CGFloat = DroppyWashSize.wrapped + 4
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var modeNoticeTimer: Task<Void, Never>?
@@ -18,262 +24,299 @@ struct WipextensionWidget: View {
 
     private var isCompact: Bool { context.isCompact }
     private var accent: Color { droplet.mode.accentColor }
-    private var controlSize: CGFloat { max(34, context.washControlSize) }
+    private var metrics: DroppyWidgetMetrics { context.layout.metrics }
 
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            if droplet.isCleaning {
-                runningLayout
-                    .padding(.horizontal, context.contentInsets.leading)
-                    .padding(.top, context.notchWrap != nil ? 0 : 2)
-                    .padding(.bottom, 2)
-                    .transition(DroppyTransition.compactContent)
-                    .id("running-hud")
-            } else if isCompact {
-                compactLayout
-                    .padding(context.contentInsets)
-                    .padding(.bottom, 6)
-                    .transition(DroppyTransition.compactContent)
-                    .id("compact-shelf")
-            } else {
-                soloLayout
-                    .padding(context.contentInsets)
-                    .padding(.bottom, 6)
-                    .transition(DroppyTransition.compactContent)
-                    .id("solo-shelf")
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .animation(reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state, value: droplet.mode)
-        .animation(reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state, value: droplet.isCleaning)
+    private var internalAnimation: Animation? {
+        (reduceMotion || context.isShelfTransitioning) ? nil : DroppyAnimation.state
     }
 
-    // MARK: - Running Layout (Compact HUD when cleaning is active)
+    private var internalTransition: AnyTransition {
+        (reduceMotion || context.isShelfTransitioning) ? .identity : DroppyTransition.compactContent
+    }
+
+    var body: some View {
+        Group {
+            if isCompact {
+                if droplet.isCleaning {
+                    pairedRunningLayout
+                        .id("paired-running")
+                        .transition(internalTransition)
+                } else {
+                    compactLayout
+                        .id("compact-idle")
+                        .transition(internalTransition)
+                }
+            } else if droplet.isCleaning {
+                runningLayout
+                    .id("solo-running")
+                    .transition(internalTransition)
+            } else {
+                soloLayout
+                    .id("solo-idle")
+                    .transition(internalTransition)
+            }
+        }
+        .animation(internalAnimation, value: droplet.isCleaning)
+        .padding(context.contentInsets)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isCompact && droplet.isCleaning ? .center : .topLeading)
+        .allowsHitTesting(!context.isShelfTransitioning)
+        .onChange(of: droplet.isCleaning) { _, cleaning in
+            if cleaning {
+                modeNoticeTimer?.cancel()
+                modeNoticeTimer = nil
+                showingModeNotice = false
+            }
+        }
+        .onDisappear {
+            modeNoticeTimer?.cancel()
+            modeNoticeTimer = nil
+        }
+    }
+
+    // MARK: - Solo Slim Running HUD Layout
 
     private var runningLayout: some View {
         Group {
             if let wrap = context.notchWrap {
+                let buttonSize = context.headerWashControlSize + 4
                 ShelfWidgetNotchWrapRow(wrap) {
-                    runningControls
+                    runningControls(diameter: buttonSize, spacing: DroppySpacing.sm)
                 } trailing: {
-                    runningTimer
+                    runningTimer(fontSize: 32)
                 }
             } else {
-                HStack(spacing: 8) {
-                    runningControls
-                    Spacer(minLength: 8)
-                    runningTimer
+                let buttonSize = context.washControlSize + 4
+                HStack(spacing: DroppySpacing.sm) {
+                    runningControls(diameter: buttonSize, spacing: DroppySpacing.sm)
+
+                    Text(droplet.unlockHintText)
+                        .font(.system(size: metrics.captionTextSize, weight: .medium))
+                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .minimumScaleFactor(0.75)
+
+                    Spacer(minLength: DroppySpacing.xs)
+
+                    runningTimer(fontSize: 32)
                 }
-                .frame(height: controlSize)
+                .frame(height: buttonSize)
                 .frame(maxWidth: .infinity)
             }
         }
     }
 
-    private var runningControls: some View {
-        HStack(spacing: 8) {
-            // Stop Button: Accent circular wash button with stop square
+    // MARK: - Paired Running Layout (Center Row)
+
+    private var pairedRunningLayout: some View {
+        let isTight = metrics.density == .tight
+        let buttonSize = isTight ? DroppyWashSize.paired + 2 : DroppyWashSize.solo
+        let timerSize: CGFloat = isTight ? metrics.figureTextSize + 4 : 28
+
+        return VStack(spacing: 0) {
+            Spacer(minLength: 0)
+
+            HStack(spacing: DroppySpacing.xs) {
+                runningControls(diameter: buttonSize, spacing: metrics.controlSpacing)
+
+                Spacer(minLength: DroppySpacing.xs)
+
+                runningTimer(fontSize: timerSize)
+            }
+            .frame(height: buttonSize)
+
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    private func runningControls(diameter: CGFloat, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
             Button {
-                withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
+                withAnimation(internalAnimation) {
                     droplet.stopCleaning()
                 }
             } label: {
-                Image(systemName: "square.fill")
-                    .font(.system(size: 15, weight: .bold))
+                Image(systemName: "stop.fill")
             }
             .buttonStyle(
                 DroppyWashCircleButtonStyle(
-                    diameter: controlSize,
+                    diameter: diameter,
                     tone: .accent(accent),
                     usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
                 )
             )
             .help("Stop cleaning and unlock")
+            .accessibilityLabel("Stop cleaning")
 
-            // Mode Indicator: Display-only circular neutral badge showing active mode (not interactive during cleaning)
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(0.12))
-                    .frame(width: controlSize, height: controlSize)
-
-                Image(systemName: droplet.mode.icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(AdaptiveColors.notchSurfacePrimaryText)
-            }
-            .help("Cleaning mode: \(droplet.mode.title)")
+            Image(systemName: droplet.mode.icon)
+                .droppyWashCircle(
+                    diameter: diameter,
+                    tone: .neutral,
+                    usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                )
+                .opacity(0.75)
+                .help("Cleaning mode: \(droplet.mode.title)")
+                .accessibilityLabel("Cleaning mode: \(droplet.mode.title)")
         }
     }
 
-    private var runningTimer: some View {
+    private func runningTimer(fontSize: CGFloat) -> some View {
         Text(formattedTime)
-            .font(.system(size: 28, weight: .semibold, design: .rounded))
+            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
             .monospacedDigit()
             .contentTransition(.numericText(countsDown: true))
+            .animation(internalAnimation, value: droplet.remainingSeconds)
             .foregroundStyle(accent)
             .lineLimit(1)
             .minimumScaleFactor(0.6)
-            .animation(
-                reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state,
-                value: formattedTime
-            )
     }
 
-    // MARK: - Solo Layout
+    // MARK: - Solo Idle Layout
 
     private var soloLayout: some View {
-        VStack(spacing: 6) {
-            // Top Section: Stay Awake Minute Tape Scrubber (1 - 30 minutes)
-            TimerTapeScrubber(
-                selectedMinutes: Binding(
-                    get: {
-                        if droplet.isCleaning {
-                            return max(1, Int(ceil(Double(droplet.remainingSeconds) / 60.0)))
-                        }
-                        return droplet.selectedDuration
-                    },
-                    set: { droplet.updateSelectedDuration($0) }
-                ),
-                range: 1...30,
-                accent: accent,
-                compact: context.isCompact,
-                infinityAtEnd: false,
-                onDetent: { _ in
-                    droplet.playDetentFeedback()
-                }
-            )
-            .allowsHitTesting(!droplet.isCleaning && !context.isPreview && !context.isShelfTransitioning)
-
-            // Bottom Section: Controls & Readout
-            HStack(spacing: 10) {
-                // 1. Start / Stop Pill Button
-                Button {
-                    withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
-                        droplet.toggleCleaning()
-                    }
-                } label: {
-                    Text(droplet.isCleaning ? "Stop Cleaning" : "Start Cleaning")
-                        .font(.system(size: 13, weight: .bold))
-                }
-                .buttonStyle(
-                    DroppyWashPillButtonStyle(
-                        height: context.washControlSize,
-                        tone: .accent(accent),
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    )
-                )
-
-                // 2. Mode Toggle Circular Button (Neutral glass wash)
-                Button {
-                    cycleMode()
-                } label: {
-                    Image(systemName: droplet.mode.icon)
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .buttonStyle(
-                    DroppyWashCircleButtonStyle(
-                        diameter: context.washControlSize,
-                        tone: .neutral,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    )
-                )
-                .help("Switch cleaning mode: \(droplet.mode.title)")
-
-                Spacer(minLength: 8)
-
-                // 3. Right Readout: single Text view animating via numericText tumbler on mode change
-                Text(showingModeNotice ? droplet.mode.blockNoticeText : formattedTime)
-                    .font(.system(size: showingModeNotice ? 12 : 28, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .contentTransition(.numericText(countsDown: droplet.isCleaning))
-                    .foregroundStyle(accent)
-                    .lineLimit(showingModeNotice ? 2 : 1)
-                    .multilineTextAlignment(.trailing)
-                    .minimumScaleFactor(0.5)
-                    .animation(
-                        reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state,
-                        value: formattedTime
-                    )
-                    .animation(
-                        reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state,
-                        value: showingModeNotice
-                    )
-            }
-            .frame(height: 34)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    // MARK: - Compact Layout
-
-    private var compactLayout: some View {
-        VStack(spacing: DroppySpacing.xsm) {
-            HStack(spacing: 4) {
-                Image(systemName: droplet.mode.icon)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                Text(droplet.mode.title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(AdaptiveColors.notchSurfaceSecondaryText)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
+        let primaryButtonHeight: CGFloat = DroppyWashSize.solo
+        return VStack(spacing: 0) {
+            // Minute Tape Scrubber (1 - 30 minutes)
+            durationScrubber(compact: false)
 
             Spacer(minLength: 0)
 
-            HStack {
+            // Bottom Controls & Readout
+            HStack(spacing: DroppySpacing.sm) {
                 Button {
-                    withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
+                    withAnimation(internalAnimation) {
                         droplet.toggleCleaning()
                     }
                 } label: {
-                    Image(systemName: droplet.isCleaning ? "lock.fill" : "lock.open.fill")
-                        .font(.system(size: 14, weight: .semibold))
+                    Text(droplet.isCleaning ? "Stop cleaning" : "Start cleaning")
                 }
                 .buttonStyle(
-                    DroppyWashCircleButtonStyle(
-                        diameter: context.washControlSize,
+                    DroppyWashPillButtonStyle(
+                        height: primaryButtonHeight,
                         tone: .accent(accent),
                         usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
                     )
                 )
 
-                // Neutral mode button in compact layout
-                Button {
-                    cycleMode()
-                } label: {
-                    Image(systemName: droplet.mode.icon)
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(
-                    DroppyWashCircleButtonStyle(
-                        diameter: context.washControlSize,
-                        tone: .neutral,
-                        usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
-                    )
+                modeCycleButton(diameter: primaryButtonHeight)
+
+                Spacer(minLength: DroppySpacing.xs)
+
+                readoutView(
+                    noticeFontSize: metrics.titleTextSize - 1,
+                    figureFontSize: 28
                 )
-
-                Spacer(minLength: 0)
-
-                Text(showingModeNotice ? droplet.mode.title : formattedTime)
-                    .font(.system(size: showingModeNotice ? 11 : 16, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .contentTransition(.numericText(countsDown: droplet.isCleaning))
-                    .foregroundStyle(accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .animation(
-                        reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state,
-                        value: formattedTime
-                    )
-                    .animation(
-                        reduceMotion || context.isShelfTransitioning ? nil : DroppyAnimation.state,
-                        value: showingModeNotice
-                    )
             }
+            .frame(height: primaryButtonHeight)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    // MARK: - Helpers
+    // MARK: - Compact / Paired Idle Layout (2 Rows)
+
+    private var compactLayout: some View {
+        let controlSize = metrics.controlSize
+        return VStack(spacing: 0) {
+            // Row 1: Compact Minute Tape Scrubber
+            durationScrubber(compact: true)
+
+            Spacer(minLength: DroppySpacing.xs)
+
+            // Row 2: Leading Start/Stop + Mode circles, Trailing Timer / Notice readout
+            HStack(spacing: DroppySpacing.xs) {
+                HStack(spacing: metrics.controlSpacing) {
+                    Button {
+                        withAnimation(internalAnimation) {
+                            droplet.toggleCleaning()
+                        }
+                    } label: {
+                        Image(systemName: droplet.isCleaning ? "stop.fill" : "play.fill")
+                    }
+                    .buttonStyle(
+                        DroppyWashCircleButtonStyle(
+                            diameter: controlSize,
+                            tone: .accent(accent),
+                            usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+                        )
+                    )
+                    .help(droplet.isCleaning ? "Stop cleaning" : "Start cleaning")
+                    .accessibilityLabel(droplet.isCleaning ? "Stop cleaning" : "Start cleaning")
+
+                    modeCycleButton(diameter: controlSize)
+                }
+
+                Spacer(minLength: DroppySpacing.xs)
+
+                readoutView(
+                    noticeFontSize: metrics.secondaryTextSize,
+                    figureFontSize: metrics.figureTextSize
+                )
+            }
+            .frame(height: metrics.controlRowHeight)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    // MARK: - Shared Components & Helpers
+
+    private func durationScrubber(compact: Bool) -> some View {
+        TimerTapeScrubber(
+            selectedMinutes: Binding(
+                get: {
+                    if droplet.isCleaning {
+                        return max(1, Int(ceil(Double(droplet.remainingSeconds) / 60.0)))
+                    }
+                    return droplet.selectedDuration
+                },
+                set: { droplet.updateSelectedDuration($0) }
+            ),
+            range: 1...30,
+            accent: accent,
+            compact: compact,
+            infinityAtEnd: false,
+            onDetent: { _ in
+                droplet.playDetentFeedback()
+            }
+        )
+        .allowsHitTesting(!droplet.isCleaning && !context.isPreview && !context.isShelfTransitioning)
+        .opacity(droplet.isCleaning ? 0.55 : 1.0)
+    }
+
+    private func readoutView(noticeFontSize: CGFloat, figureFontSize: CGFloat) -> some View {
+        Text(showingModeNotice ? droplet.mode.blockNoticeText : formattedTime)
+            .font(.system(
+                size: showingModeNotice ? noticeFontSize : figureFontSize,
+                weight: .semibold,
+                design: showingModeNotice ? .default : .rounded
+            ))
+            .monospacedDigit()
+            .contentTransition(.numericText(countsDown: droplet.isCleaning))
+            .animation(droplet.isCleaning ? internalAnimation : nil, value: droplet.remainingSeconds)
+            .foregroundStyle(accent)
+            .lineLimit(showingModeNotice ? 2 : 1)
+            .multilineTextAlignment(.trailing)
+            .minimumScaleFactor(0.55)
+    }
+
+    private func modeCycleButton(diameter: CGFloat) -> some View {
+        Button {
+            cycleMode()
+        } label: {
+            Image(systemName: droplet.mode.icon)
+        }
+        .buttonStyle(
+            DroppyWashCircleButtonStyle(
+                diameter: diameter,
+                tone: .neutral,
+                usesAdaptiveForegrounds: context.usesAdaptiveForegrounds
+            )
+        )
+        .disabled(droplet.isCleaning)
+        .opacity(droplet.isCleaning ? 0.45 : 1.0)
+        .help(droplet.isCleaning ? "Stop cleaning before switching modes" : "Switch cleaning mode: \(droplet.mode.title)")
+        .accessibilityLabel("Switch cleaning mode")
+    }
 
     private var formattedTime: String {
         let totalSeconds = droplet.isCleaning ? droplet.remainingSeconds : (droplet.selectedDuration * 60)
@@ -283,21 +326,22 @@ struct WipextensionWidget: View {
     }
 
     private func cycleMode() {
-        withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
-            droplet.mode = droplet.mode.next
+        guard !droplet.isCleaning else { return }
+        withAnimation(internalAnimation) {
+            droplet.updateMode(droplet.mode.next)
             triggerModeNotice()
         }
     }
 
     private func triggerModeNotice() {
         modeNoticeTimer?.cancel()
-        withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
+        withAnimation(internalAnimation) {
             showingModeNotice = true
         }
         modeNoticeTimer = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1800))
             guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? nil : DroppyAnimation.state) {
+            withAnimation(internalAnimation) {
                 showingModeNotice = false
             }
         }

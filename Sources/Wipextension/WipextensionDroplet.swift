@@ -3,12 +3,12 @@
 //  Wipextension
 //
 
-import Combine
-import CoreGraphics
 import ApplicationServices
 import AppKit
 import Carbon.HIToolbox
-import DroppyKit
+import Combine
+import CoreGraphics
+@_weakLinked import DroppyKit
 import SwiftUI
 
 /// The class Droppy's loader instantiates, named in the bundle's
@@ -27,16 +27,6 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
     internal var host: DropletHost?
     private let activitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
-    private let shelfWidgetLayoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
-
-    public func autoStopDuration() -> Int {
-        host?.preferences.value(forKey: "autoStopDuration", default: 60) ?? 60
-    }
-
-    public func setAutoStopDuration(_ value: Int) {
-        host?.preferences.setValue(value, forKey: "autoStopDuration")
-        objectWillChange.send()
-    }
 
     public func currentShortcut() -> DropletKeyboardShortcut? {
         host?.shortcuts.currentShortcut(id: "toggle")
@@ -44,14 +34,6 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
     public func openShortcuts() {
         host?.workspace.openShortcuts()
-    }
-
-    public func openLicense() {
-        if let licenseURL = Bundle(for: WipextensionPrincipal.self).url(forResource: "LICENSE", withExtension: nil) {
-            NSWorkspace.shared.open(licenseURL)
-        } else if let bundleURL = Bundle(for: WipextensionPrincipal.self).bundleURL as URL? {
-            NSWorkspace.shared.activateFileViewerSelecting([bundleURL])
-        }
     }
 
     public static let acknowledgementsGitLabURL = "https://gitlab.com/droppyformac1/droplets/-/blob/main/droplets/wipextension/NOTICE.md"
@@ -68,12 +50,6 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
-    public func openDroppyWebsite() {
-        if let url = URL(string: "https://getdroppy.app") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     public func playDetentFeedback() {
         host?.feedback.play(.tick)
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
@@ -81,6 +57,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
     @Published public private(set) var isCleaning: Bool = false
     @Published public private(set) var remainingSeconds: Int = 300
+    @Published public private(set) var cleaningEndsAt: Date?
     @Published public var selectedDuration: Int = 5 {
         didSet {
             let clamped = min(max(selectedDuration, 1), 30)
@@ -91,11 +68,19 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
     @Published public var mode: CleaningMode = .keyboard {
         didSet {
+            if isCleaning && mode != oldValue {
+                mode = oldValue
+                return
+            }
             host?.preferences.setValue(mode.rawValue, forKey: "cleaningMode")
         }
     }
     @Published public var includeTrackpad: Bool = false {
         didSet {
+            if isCleaning && includeTrackpad != oldValue {
+                includeTrackpad = oldValue
+                return
+            }
             host?.preferences.setValue(includeTrackpad, forKey: "includeTrackpad")
         }
     }
@@ -108,14 +93,20 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         return String(format: "%d:%02d", mins, secs)
     }
 
-    private let brightnessController = DisplayBrightnessController()
-    fileprivate let hardwareFilter = DeviceHardwareFilter()
+    public var unlockHintText: String {
+        if let shortcut = currentShortcut() {
+            return "\(shortcut.displayString) or ⎋ 5× to unlock"
+        }
+        return "Press ⎋ 5× to unlock"
+    }
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
-    private var notificationObservers: [NSObjectProtocol] = []
+    private let brightnessController = DisplayBrightnessController()
+    private var eventTapController: CleaningEventTap?
+    private var notificationObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var countdownTask: Task<Void, Never>?
-    nonisolated(unsafe) private var cachedToggleShortcut: DropletKeyboardShortcut?
+    private var unlockConfirmationTask: Task<Void, Never>?
+    private var permissionTask: Task<Void, Never>?
+    private let shelfWidgetLayoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
     public var defaultToggleShortcut: DropletKeyboardShortcut {
         DropletKeyboardShortcut(
@@ -143,16 +134,40 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func deactivate() {
+        permissionTask?.cancel()
+        permissionTask = nil
+        unlockConfirmationTask?.cancel()
+        unlockConfirmationTask = nil
+        countdownTask?.cancel()
+        countdownTask = nil
         if isCleaning {
             stopCleaning()
+        } else {
+            eventTapController?.stop()
+            eventTapController = nil
+            removeSystemSafetyObservers()
+            brightnessController.hideOverlays()
         }
+        host?.shortcuts.unregister(id: "toggle")
         isShowingUnlockConfirmation = false
         activitySubject.send(nil)
         host = nil
     }
 
     public func updateSelectedDuration(_ newDuration: Int) {
-        selectedDuration = min(max(newDuration, 1), 30)
+        let clamped = min(max(newDuration, 1), 30)
+        guard clamped != selectedDuration else { return }
+        selectedDuration = clamped
+    }
+
+    public func updateMode(_ newMode: CleaningMode) {
+        guard !isCleaning, newMode != mode else { return }
+        mode = newMode
+    }
+
+    public func updateIncludeTrackpad(_ newValue: Bool) {
+        guard !isCleaning, newValue != includeTrackpad else { return }
+        includeTrackpad = newValue
     }
 
     public func toggleCleaning() {
@@ -166,258 +181,190 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     public func startCleaning() {
         guard !isCleaning else { return }
 
+        permissionTask?.cancel()
+        permissionTask = nil
+        unlockConfirmationTask?.cancel()
+        unlockConfirmationTask = nil
         isShowingUnlockConfirmation = false
 
-        let status = host?.permissions.status(for: .accessibility) ?? .notDetermined
-        if status != .granted {
-            Task {
-                if status == .notDetermined {
-                    let granted = await host?.permissions.request(.accessibility) == .granted
-                    if granted {
-                        await MainActor.run { self.startCleaning() }
-                    }
-                } else {
-                    await MainActor.run {
-                        host?.permissions.openSystemSettings(for: .accessibility)
+        // Display-only mode uses overlay panels and needs no Accessibility event tap.
+        if mode.locksKeyboard {
+            let status = host?.permissions.status(for: .accessibility) ?? .notDetermined
+            if status != .granted {
+                WipextensionHUD.presentAccessibilityNeeded(host: host) { [weak self] in
+                    self?.host?.permissions.openSystemSettings(for: .accessibility)
+                }
+                permissionTask = Task { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    if status == .notDetermined {
+                        let granted = await self.host?.permissions.request(.accessibility) == .granted
+                        guard !Task.isCancelled else { return }
+                        if granted {
+                            await MainActor.run {
+                                guard !Task.isCancelled else { return }
+                                self.startCleaning()
+                            }
+                        }
+                    } else {
+                        await MainActor.run {
+                            guard !Task.isCancelled else { return }
+                            self.host?.permissions.openSystemSettings(for: .accessibility)
+                        }
                     }
                 }
-            }
-            return
-        }
-
-        self.cachedToggleShortcut = host?.shortcuts.currentShortcut(id: "toggle")
-
-        // 1. Dim built-in display if display cleaning is active
-        if mode == .display || mode == .both {
-            brightnessController.dimBuiltInToZero()
-        }
-
-        // 2. Setup event tap if keyboard or trackpad cleaning is active
-        if mode == .keyboard || mode == .both {
-            var mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) |
-                                    (1 << CGEventType.keyUp.rawValue) |
-                                    (1 << CGEventType.flagsChanged.rawValue) |
-                                    (1 << 14) // NX_SYSDEFINED
-
-            if includeTrackpad {
-                mask |= (1 << CGEventType.leftMouseDown.rawValue) |
-                        (1 << CGEventType.leftMouseUp.rawValue) |
-                        (1 << CGEventType.rightMouseDown.rawValue) |
-                        (1 << CGEventType.rightMouseUp.rawValue) |
-                        (1 << CGEventType.mouseMoved.rawValue) |
-                        (1 << CGEventType.leftMouseDragged.rawValue) |
-                        (1 << CGEventType.rightMouseDragged.rawValue) |
-                        (1 << CGEventType.scrollWheel.rawValue) |
-                        (1 << CGEventType.otherMouseDown.rawValue) |
-                        (1 << CGEventType.otherMouseUp.rawValue) |
-                        (1 << CGEventType.otherMouseDragged.rawValue) |
-                        (1 << 29) // Gesture events
+                return
             }
 
-            // droppykit-lint: allow event-tap: suppresses keyboard and trackpad inputs while cleaning session is active
-            eventTap = CGEvent.tapCreate(
-                tap: .cghidEventTap,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: mask,
-                callback: { proxy, type, event, refcon in
-                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                        if let ref = refcon {
-                            let droplet = Unmanaged<WipextensionDroplet>.fromOpaque(ref).takeUnretainedValue()
-                            if let tap = droplet.eventTap {
-                                CGEvent.tapEnable(tap: tap, enable: true)
-                            }
-                        }
-                        return Unmanaged.passUnretained(event)
+            let shortcut = host?.shortcuts.currentShortcut(id: "toggle")
+            let hardwareSnapshot = includeTrackpad ? DeviceHardwareFilter.captureSnapshot() : .empty
+            let tapController = CleaningEventTap(
+                includeTrackpad: includeTrackpad,
+                hardwareSnapshot: hardwareSnapshot,
+                shortcut: shortcut,
+                onEmergencyUnlock: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.host?.log.info("Emergency 5x Escape unlock triggered.")
+                        self?.stopCleaning()
                     }
-
-                    guard let ref = refcon else { return Unmanaged.passUnretained(event) }
-                    let droplet = Unmanaged<WipextensionDroplet>.fromOpaque(ref).takeUnretainedValue()
-
-                    // Check for global unlock keyboard shortcut
-                    if type == .keyDown || type == .keyUp {
-                        if let shortcut = droplet.cachedToggleShortcut, let nsEvent = NSEvent(cgEvent: event) {
-                            var mask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
-                            let dropFlags = NSEvent.ModifierFlags(rawValue: shortcut.modifiers)
-                            if dropFlags.contains(.function) { mask.insert(.function) }
-                            if nsEvent.keyCode == shortcut.keyCode && nsEvent.modifierFlags.intersection(mask) == dropFlags.intersection(mask) {
-                                return Unmanaged.passUnretained(event)
-                            }
-                        }
-                        // Drop all other keystrokes
-                        return nil
-                    }
-
-                    // For pointer / trackpad events
-                    if droplet.includeTrackpad {
-                        if droplet.hardwareFilter.isBuiltInTrackpad(event: event) {
-                            return nil // Block built-in trackpad
-                        } else {
-                            return Unmanaged.passUnretained(event) // Allow external mouse
-                        }
-                    }
-
-                    return Unmanaged.passUnretained(event)
-                },
-                userInfo: UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+                }
             )
 
-            if let tap = eventTap {
-                runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-                if let source = runLoopSource {
-                    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-                    CGEvent.tapEnable(tap: tap, enable: true)
-                }
+            guard tapController.start() else {
+                host?.log.error("Failed to create CGEventTap; aborting cleaning start.")
+                WipextensionHUD.presentTapFailed(host: host)
+                return
             }
+            self.eventTapController = tapController
         }
 
-        withAnimation(DroppyAnimation.state) {
-            isCleaning = true
-            remainingSeconds = selectedDuration * 60
+        if mode.dimsDisplay {
+            brightnessController.showCleaningOverlays(
+                unlockHint: unlockHintText,
+                allowsEscapeKey: !mode.locksKeyboard,
+                onStop: { [weak self] in
+                    self?.stopCleaning()
+                }
+            )
         }
-        shelfWidgetLayoutInvalidationSubject.send("wipextension")
+
+        let totalSeconds = selectedDuration * 60
+        isCleaning = true
+        remainingSeconds = totalSeconds
+        cleaningEndsAt = Date().addingTimeInterval(TimeInterval(totalSeconds))
         host?.log.info("Started Wipextension in \(self.mode.rawValue) mode for \(self.selectedDuration) minutes.")
 
-        // 3. Register auto-stop listeners for system events
-        let center = NSWorkspace.shared.notificationCenter
-        notificationObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.host?.log.info("System is sleeping, automatically disabling Wipextension.")
-                self?.stopCleaning()
-            }
-        })
-        notificationObservers.append(center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.host?.log.info("Screens slept, automatically disabling Wipextension.")
-                self?.stopCleaning()
-            }
-        })
-        notificationObservers.append(DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.host?.log.info("Screen locked, automatically disabling Wipextension.")
-                self?.stopCleaning()
-            }
-        })
-
-        // 4. Start session countdown timer
-        countdownTask?.cancel()
-        countdownTask = Task { @MainActor in
-            while self.remainingSeconds > 0 && !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { break }
-                withAnimation(DroppyAnimation.state) {
-                    self.remainingSeconds -= 1
-                }
-            }
-            if !Task.isCancelled && self.isCleaning {
-                self.stopCleaning(completedNaturally: true)
-            }
-        }
-
+        registerSystemSafetyObservers()
+        startCountdownTask()
         publishActivity()
+        shelfWidgetLayoutInvalidationSubject.send("wipextension")
 
-        // Present HUD start card if available (DroppyKit 1.25.0 Island Notification Pill)
-        if let host = host, host.isGranted(.hud) {
-            let modeColor = self.mode.accentColor
-            let modeIcon = self.mode.icon
-            let durationText = "\(self.selectedDuration)m"
-            let noticeText = self.mode.blockNoticeText
-            host.hud.present(DropletHUDRequest(
-                id: "wipextension-start",
-                duration: 2.5,
-                priority: .normal,
-                accessibilityLabel: "Cleaning started in \(self.mode.rawValue) mode",
-                card: DropletHUDCard(
-                    title: "Cleaning Started",
-                    message: noticeText,
-                    art: DropletHUDArt {
-                        Image(systemName: modeIcon)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(modeColor)
-                    },
-                    systemImage: "lock.fill",
-                    tint: modeColor,
-                    trailingText: durationText
-                ),
-                isExpanded: true
-            ) {
-                Image(systemName: modeIcon)
-                    .foregroundStyle(modeColor)
-            } trailing: {
-                Text(durationText)
-            })
-        }
+        WipextensionHUD.presentCleaningStarted(
+            mode: mode,
+            durationMinutes: selectedDuration,
+            unlockHint: unlockHintText,
+            host: host,
+            onStop: { [weak self] in
+                self?.stopCleaning()
+            }
+        )
     }
 
     public func stopCleaning(completedNaturally: Bool = false) {
         guard isCleaning else { return }
 
-        // Restore built-in screen brightness
-        brightnessController.restoreBrightness()
-
-        // Tear down event tap
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            if let source = runLoopSource {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            }
-        }
-        eventTap = nil
-        runLoopSource = nil
-
-        // Clear observers
-        for observer in notificationObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-            DistributedNotificationCenter.default().removeObserver(observer)
-        }
-        notificationObservers.removeAll()
+        brightnessController.hideOverlays()
+        eventTapController?.stop()
+        eventTapController = nil
+        removeSystemSafetyObservers()
 
         countdownTask?.cancel()
         countdownTask = nil
 
-        withAnimation(DroppyAnimation.state) {
-            isCleaning = false
-            remainingSeconds = selectedDuration * 60
-            isShowingUnlockConfirmation = true
-        }
-        shelfWidgetLayoutInvalidationSubject.send("wipextension")
+        isCleaning = false
+        cleaningEndsAt = nil
+        remainingSeconds = selectedDuration * 60
+        isShowingUnlockConfirmation = true
         host?.log.info("Wipextension stopped.")
         publishActivity()
+        shelfWidgetLayoutInvalidationSubject.send("wipextension")
 
-        // Present HUD completion card if available (DroppyKit 1.25.0 Island Notification Pill)
-        if let host = host, host.isGranted(.hud) {
-            let modeColor = self.mode.accentColor
-            host.hud.present(DropletHUDRequest(
-                id: "wipextension-complete",
-                duration: 3.5,
-                priority: .normal,
-                accessibilityLabel: "Cleaning completed. Mac unlocked.",
-                card: DropletHUDCard(
-                    title: "Mac Unlocked",
-                    message: completedNaturally ? "Cleaning session finished safely." : "Wipextension stopped.",
-                    art: DropletHUDArt {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(modeColor)
-                    },
-                    systemImage: "lock.open.fill",
-                    tint: modeColor,
-                    trailingText: "Unlocked"
-                ),
-                isExpanded: true
-            ) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(modeColor)
-            } trailing: {
-                Text("Unlocked")
-            })
-        }
+        WipextensionHUD.dismissCleaningStarted(host: host)
+        WipextensionHUD.presentMacUnlocked(
+            completedNaturally: completedNaturally,
+            mode: mode,
+            host: host
+        )
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self = self else { return }
+        unlockConfirmationTask?.cancel()
+        unlockConfirmationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, !Task.isCancelled else { return }
             if !self.isCleaning && self.isShowingUnlockConfirmation {
                 self.isShowingUnlockConfirmation = false
                 self.publishActivity()
+            }
+        }
+    }
+
+    private func registerSystemSafetyObservers() {
+        removeSystemSafetyObservers()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let distributedCenter = DistributedNotificationCenter.default()
+
+        notificationObservers.append((
+            workspaceCenter,
+            workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.host?.log.info("System is sleeping, automatically disabling Wipextension.")
+                    self?.stopCleaning()
+                }
+            }
+        ))
+        notificationObservers.append((
+            workspaceCenter,
+            workspaceCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.host?.log.info("Screens slept, automatically disabling Wipextension.")
+                    self?.stopCleaning()
+                }
+            }
+        ))
+        notificationObservers.append((
+            distributedCenter,
+            distributedCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.host?.log.info("Screen locked, automatically disabling Wipextension.")
+                    self?.stopCleaning()
+                }
+            }
+        ))
+    }
+
+    private func removeSystemSafetyObservers() {
+        for entry in notificationObservers {
+            entry.center.removeObserver(entry.token)
+        }
+        notificationObservers.removeAll()
+    }
+
+    private func startCountdownTask() {
+        countdownTask?.cancel()
+        countdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled, let self, let endDate = self.cleaningEndsAt {
+                let remaining = max(0, Int(ceil(endDate.timeIntervalSinceNow)))
+                if self.remainingSeconds != remaining {
+                    self.remainingSeconds = remaining
+                }
+                if remaining <= 0 {
+                    break
+                }
+                // Align next wake to the upcoming second boundary of cleaningEndsAt to avoid cumulative sleep drift.
+                let nextBoundary = endDate.addingTimeInterval(-Double(remaining - 1))
+                let delay = max(0.05, min(1.05, nextBoundary.timeIntervalSinceNow))
+                try? await Task.sleep(for: .seconds(delay))
+            }
+            if let self, !Task.isCancelled && self.isCleaning {
+                self.stopCleaning(completedNaturally: true)
             }
         }
     }
@@ -427,7 +374,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             activitySubject.send(
                 LiveActivityState(
                     priority: .countdown,
-                    kind: .timer,
+                    kind: .custom,
                     accessibilityTitle: "Cleaning in progress",
                     accessibilityValue: { [weak self] in
                         guard let self = self else { return "" }
@@ -468,6 +415,346 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 }
 
+// MARK: - Dedicated Event Tap Controller
+
+/// Owns the CGEventTap on a dedicated background thread and CFRunLoop so HID
+/// input filtering never blocks Droppy's main UI thread or runs synchronous IOKit/AppKit work.
+private final class CleaningEventTap: @unchecked Sendable {
+    private static let senderIDField = CGEventField(rawValue: 87)!
+    private static let touchMouseSubtype: Int64 = 3 // NX_SUBTYPE_MOUSE_TOUCH
+
+    private let includeTrackpad: Bool
+    private let hardwareSnapshot: DeviceHardwareSnapshot
+    private let shortcutKeyCode: UInt16?
+    private let shortcutModifierMask: CGEventFlags
+    private let shortcutTargetFlags: CGEventFlags
+    private let onEmergencyUnlock: @Sendable () -> Void
+
+    private let stateLock = NSLock()
+    private let exitGroup = DispatchGroup()
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var runLoop: CFRunLoop?
+    private var thread: Thread?
+    private var isStopped: Bool = false
+
+    /// Tap-thread-only state (zero locks).
+    private var deviceIsBuiltInCache: [UInt64: Bool]
+    private var lastPointerWasBuiltIn: Bool = false
+    private var escapePressTimestamps: [UInt64] = []
+
+    init(
+        includeTrackpad: Bool,
+        hardwareSnapshot: DeviceHardwareSnapshot,
+        shortcut: DropletKeyboardShortcut?,
+        onEmergencyUnlock: @escaping @Sendable () -> Void
+    ) {
+        self.includeTrackpad = includeTrackpad
+        self.hardwareSnapshot = hardwareSnapshot
+        self.onEmergencyUnlock = onEmergencyUnlock
+
+        var initialCache: [UInt64: Bool] = [:]
+        for id in hardwareSnapshot.builtInTrackpadIDs {
+            initialCache[id] = true
+        }
+        for id in hardwareSnapshot.externalMouseIDs {
+            initialCache[id] = false
+        }
+        self.deviceIsBuiltInCache = initialCache
+
+        if let shortcut {
+            self.shortcutKeyCode = shortcut.keyCode
+            let nsFlags = NSEvent.ModifierFlags(rawValue: shortcut.modifiers)
+            var relevantMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            if nsFlags.contains(.function) {
+                relevantMask.insert(.maskSecondaryFn)
+            }
+            var target: CGEventFlags = []
+            if nsFlags.contains(.command) { target.insert(.maskCommand) }
+            if nsFlags.contains(.option) { target.insert(.maskAlternate) }
+            if nsFlags.contains(.control) { target.insert(.maskControl) }
+            if nsFlags.contains(.shift) { target.insert(.maskShift) }
+            if nsFlags.contains(.function) { target.insert(.maskSecondaryFn) }
+            self.shortcutModifierMask = relevantMask
+            self.shortcutTargetFlags = target
+        } else {
+            self.shortcutKeyCode = nil
+            self.shortcutModifierMask = []
+            self.shortcutTargetFlags = []
+        }
+    }
+
+    func start() -> Bool {
+        let ready = DispatchSemaphore(value: 0)
+        var created = false
+
+        exitGroup.enter()
+        let bgThread = Thread { [self] in
+            defer {
+                self.cleanupOnTapThread()
+                self.exitGroup.leave()
+            }
+
+            let currentLoop = CFRunLoopGetCurrent()
+
+            var mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) |
+                                    (1 << CGEventType.keyUp.rawValue) |
+                                    (1 << CGEventType.flagsChanged.rawValue) |
+                                    (1 << 14) // NX_SYSDEFINED
+
+            if self.includeTrackpad {
+                mask |= (1 << CGEventType.leftMouseDown.rawValue) |
+                        (1 << CGEventType.leftMouseUp.rawValue) |
+                        (1 << CGEventType.rightMouseDown.rawValue) |
+                        (1 << CGEventType.rightMouseUp.rawValue) |
+                        (1 << CGEventType.mouseMoved.rawValue) |
+                        (1 << CGEventType.leftMouseDragged.rawValue) |
+                        (1 << CGEventType.rightMouseDragged.rawValue) |
+                        (1 << CGEventType.scrollWheel.rawValue) |
+                        (1 << CGEventType.otherMouseDown.rawValue) |
+                        (1 << CGEventType.otherMouseUp.rawValue) |
+                        (1 << CGEventType.otherMouseDragged.rawValue) |
+                        (1 << 29) // Gesture events
+            }
+
+            // droppykit-lint: allow event-tap: Wipextension blocks keyboard keys, modifier/NX_SYSDEFINED media keys, and built-in trackpad pointer events during user-initiated cleaning sessions (which host.shortcuts cannot intercept); runs on its own dedicated thread and tears down in stopCleaning() and deactivate().
+            let machPort = CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: { _, type, event, refcon in
+                    guard let refcon else { return Unmanaged.passUnretained(event) }
+                    let controller = Unmanaged<CleaningEventTap>.fromOpaque(refcon).takeUnretainedValue()
+                    return controller.handleEvent(type: type, event: event)
+                },
+                userInfo: UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+            )
+
+            guard let machPort,
+                  let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0)
+            else {
+                created = false
+                ready.signal()
+                return
+            }
+
+            self.stateLock.lock()
+            if self.isStopped {
+                self.stateLock.unlock()
+                CFMachPortInvalidate(machPort)
+                created = false
+                ready.signal()
+                return
+            }
+            self.runLoop = currentLoop
+            self.tap = machPort
+            self.runLoopSource = source
+            self.stateLock.unlock()
+
+            CFRunLoopAddSource(currentLoop, source, .commonModes)
+            CGEvent.tapEnable(tap: machPort, enable: true)
+
+            created = true
+            ready.signal()
+            CFRunLoopRun()
+        }
+
+        bgThread.name = "dev.droppy.wipextension.event-tap"
+        bgThread.qualityOfService = .userInteractive
+        stateLock.lock()
+        self.thread = bgThread
+        stateLock.unlock()
+        bgThread.start()
+        ready.wait()
+        return created
+    }
+
+    func stop() {
+        stateLock.lock()
+        guard !isStopped else {
+            stateLock.unlock()
+            return
+        }
+        isStopped = true
+        let activeTap = tap
+        let activeLoop = runLoop
+        let activeThread = thread
+        stateLock.unlock()
+
+        if let activeTap {
+            CGEvent.tapEnable(tap: activeTap, enable: false)
+        }
+        if let activeLoop {
+            CFRunLoopPerformBlock(activeLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+                self?.cleanupOnTapThread()
+                CFRunLoopStop(activeLoop)
+            }
+            CFRunLoopWakeUp(activeLoop)
+        } else {
+            cleanupOnTapThread()
+        }
+
+        if let activeThread, activeThread !== Thread.current {
+            _ = exitGroup.wait(timeout: .now() + .milliseconds(250))
+        }
+    }
+
+    private func cleanupOnTapThread() {
+        stateLock.lock()
+        let activeTap = tap
+        let activeSource = runLoopSource
+        let activeLoop = runLoop
+        tap = nil
+        runLoopSource = nil
+        runLoop = nil
+        thread = nil
+        stateLock.unlock()
+
+        if let activeTap {
+            CGEvent.tapEnable(tap: activeTap, enable: false)
+        }
+        if let activeSource, let activeLoop {
+            CFRunLoopRemoveSource(activeLoop, activeSource, .commonModes)
+        }
+        if let activeTap {
+            CFMachPortInvalidate(activeTap)
+        }
+
+        escapePressTimestamps.removeAll(keepingCapacity: false)
+        deviceIsBuiltInCache.removeAll(keepingCapacity: false)
+        lastPointerWasBuiltIn = false
+    }
+
+    private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        stateLock.lock()
+        let activeTap = tap
+        let stopped = isStopped
+        stateLock.unlock()
+
+        guard !stopped else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let activeTap {
+                CGEvent.tapEnable(tap: activeTap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Consume NX_SYSDEFINED (volume, brightness, media, Spotlight, Dictation, Mission Control).
+        if type.rawValue == 14 {
+            return nil
+        }
+
+        // Pass modifier state transitions so the global unlock shortcut stays functional
+        // and never gets routed into the trackpad filter.
+        if type == .flagsChanged {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown || type == .keyUp {
+            let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+
+            // Hardcoded emergency escape hatch: pressing Escape 5 times within 2 seconds.
+            if type == .keyDown,
+               keyCode == UInt16(kVK_Escape),
+               event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+            {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let windowNs: UInt64 = 2_000_000_000
+                escapePressTimestamps.removeAll { now - $0 > windowNs }
+                escapePressTimestamps.append(now)
+                if escapePressTimestamps.count >= 5 {
+                    escapePressTimestamps.removeAll()
+                    onEmergencyUnlock()
+                    return nil
+                }
+            }
+
+            if let shortcutKeyCode,
+               keyCode == shortcutKeyCode,
+               event.flags.intersection(shortcutModifierMask) == shortcutTargetFlags
+            {
+                return Unmanaged.passUnretained(event)
+            }
+
+            return nil
+        }
+
+        if includeTrackpad && Self.isPointerOrGestureEvent(type) {
+            if shouldBlockPointerEvent(type: type, event: event) {
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+
+    private func shouldBlockPointerEvent(type: CGEventType, event: CGEvent) -> Bool {
+        if type.rawValue == 29 {
+            lastPointerWasBuiltIn = true
+            return true
+        }
+        if type == .scrollWheel && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+            lastPointerWasBuiltIn = true
+            return true
+        }
+
+        let subtype = event.getIntegerValueField(.mouseEventSubtype)
+        if subtype == Self.touchMouseSubtype {
+            lastPointerWasBuiltIn = true
+            return true
+        }
+
+        let senderID = UInt64(bitPattern: event.getIntegerValueField(Self.senderIDField))
+        if senderID != 0 {
+            let isBuiltIn: Bool
+            if let cached = deviceIsBuiltInCache[senderID] {
+                isBuiltIn = cached
+            } else {
+                let resolved = DeviceHardwareFilter.resolveIsBuiltInTrackpad(senderID: senderID)
+                if deviceIsBuiltInCache.count >= 256 {
+                    deviceIsBuiltInCache.removeAll(keepingCapacity: true)
+                    for id in hardwareSnapshot.builtInTrackpadIDs {
+                        deviceIsBuiltInCache[id] = true
+                    }
+                    for id in hardwareSnapshot.externalMouseIDs {
+                        deviceIsBuiltInCache[id] = false
+                    }
+                }
+                deviceIsBuiltInCache[senderID] = resolved
+                isBuiltIn = resolved
+            }
+            lastPointerWasBuiltIn = isBuiltIn
+            return isBuiltIn
+        }
+
+        // senderID == 0: tap-to-click or synthesized mouse events from the built-in trackpad
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        if sourcePID == 0 && (lastPointerWasBuiltIn || hardwareSnapshot.externalMouseIDs.isEmpty) {
+            return true
+        }
+        return false
+    }
+
+    private static func isPointerOrGestureEvent(_ type: CGEventType) -> Bool {
+        switch type {
+        case .leftMouseDown, .leftMouseUp,
+             .rightMouseDown, .rightMouseUp,
+             .mouseMoved,
+             .leftMouseDragged, .rightMouseDragged,
+             .scrollWheel,
+             .otherMouseDown, .otherMouseUp, .otherMouseDragged:
+            return true
+        default:
+            return type.rawValue == 29
+        }
+    }
+}
+
 // MARK: - Shelf widget
 
 extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutProviding {
@@ -477,13 +764,35 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
                 id: "wipextension",
                 title: "Wipextension",
                 systemImage: "sparkles",
-                layoutTraits: ShelfWidgetLayoutTraits(
-                    preferredSoloWidth: 350,
-                    preferredPairedWidth: 175,
-                    contentHeight: .fixed(DroppyShellMetrics.shelfWidgetStandardContentHeight + 14)
-                )
+                layoutTraits: layoutTraits(forCleaning: isCleaning)
             )
         ]
+    }
+
+    public func currentLayoutTraits(for id: ShelfWidgetID) -> ShelfWidgetLayoutTraits? {
+        guard id == "wipextension" else { return nil }
+        return layoutTraits(forCleaning: isCleaning)
+    }
+
+    public var shelfWidgetLayoutInvalidationPublisher: AnyPublisher<ShelfWidgetID, Never> {
+        shelfWidgetLayoutInvalidationSubject.eraseToAnyPublisher()
+    }
+
+    private func layoutTraits(forCleaning cleaning: Bool) -> ShelfWidgetLayoutTraits {
+        if cleaning {
+            return ShelfWidgetLayoutTraits(
+                single: ShelfWidgetModeSize(width: 350, contentHeight: WipextensionWidget.runningSoloContentHeight),
+                split: ShelfWidgetModeSize(width: 175, contentHeight: WipextensionWidget.idleSplitContentHeight),
+                header: ShelfWidgetHeaderTraits(
+                    height: WipextensionWidget.runningHeaderHeight,
+                    besideExtent: 78
+                )
+            )
+        }
+        return ShelfWidgetLayoutTraits(
+            single: ShelfWidgetModeSize(width: 350, contentHeight: WipextensionWidget.idleSoloContentHeight),
+            split: ShelfWidgetModeSize(width: 175, contentHeight: WipextensionWidget.idleSplitContentHeight)
+        )
     }
 
     public func makeWidgetView(_ id: ShelfWidgetID, context: ShelfWidgetContext) -> AnyView {
@@ -491,28 +800,6 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
     }
 
     public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
-
-    public var shelfWidgetLayoutInvalidationPublisher: AnyPublisher<ShelfWidgetID, Never> {
-        shelfWidgetLayoutInvalidationSubject.eraseToAnyPublisher()
-    }
-
-    public func currentLayoutTraits(for id: ShelfWidgetID) -> ShelfWidgetLayoutTraits? {
-        guard id == "wipextension" else { return nil }
-        if isCleaning {
-            return ShelfWidgetLayoutTraits(
-                preferredSoloWidth: 350,
-                preferredPairedWidth: 175,
-                contentHeight: .fixed(48),
-                notchWrap: ShelfWidgetNotchWrapTraits(headerHeight: 34, besideExtent: 64)
-            )
-        } else {
-            return ShelfWidgetLayoutTraits(
-                preferredSoloWidth: 350,
-                preferredPairedWidth: 175,
-                contentHeight: .fixed(DroppyShellMetrics.shelfWidgetStandardContentHeight + 14)
-            )
-        }
-    }
 }
 
 // MARK: - Live activity
@@ -541,11 +828,6 @@ extension WipextensionDroplet: LiveActivityProviding {
     public func makeCompanionCompact(context: CompactLiveActivityContext) -> AnyView {
         AnyView(WipextensionCompanionCompact(droplet: self, context: context))
     }
-
-    public func makeCompanionDetail(context: LiveActivityContext) -> AnyView? {
-        guard isCleaning else { return nil }
-        return AnyView(WipextensionCompanionDetail(droplet: self, context: context))
-    }
 }
 
 // MARK: - MCP Tools (AI Apps)
@@ -556,7 +838,7 @@ extension WipextensionDroplet: MCPToolProviding {
             DropletMCPTool(
                 name: "start_cleaning",
                 title: "Start cleaning",
-                summary: "Locks keyboard input, trackpad gestures, and optionally dims the display to clean the Mac. Takes duration in minutes (1–30), mode ('keyboard', 'display', or 'both'), and include_trackpad (boolean).",
+                summary: "Locks keyboard input, trackpad gestures, and optionally dims displays to clean the Mac. Takes duration in minutes (1–30), mode ('keyboard', 'display', or 'both'), and include_trackpad (boolean).",
                 inputSchemaJSON: """
                 {
                   "type": "object",
@@ -578,12 +860,13 @@ extension WipextensionDroplet: MCPToolProviding {
                     }
                   }
                 }
-                """
+                """,
+                isDestructive: true
             ),
             DropletMCPTool(
                 name: "stop_cleaning",
                 title: "Stop cleaning",
-                summary: "Stops an active cleaning session and restores screen brightness, keyboard input, and trackpad functionality."
+                summary: "Stops an active cleaning session and restores displays, keyboard input, and trackpad functionality."
             ),
             DropletMCPTool(
                 name: "get_status",
@@ -596,13 +879,26 @@ extension WipextensionDroplet: MCPToolProviding {
     public func performMCPTool(named name: String, argumentsJSON: String) async throws -> String {
         switch name {
         case "start_cleaning":
+            if self.isCleaning {
+                let result: [String: Any] = [
+                    "status": "already_cleaning",
+                    "is_cleaning": true,
+                    "duration_minutes": self.selectedDuration,
+                    "remaining_seconds": self.remainingSeconds,
+                    "mode": self.mode.rawValue,
+                    "include_trackpad": self.includeTrackpad
+                ]
+                let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted])
+                return String(decoding: data, as: UTF8.self)
+            }
+
             struct StartArgs: Decodable {
                 let duration_minutes: Int?
                 let mode: String?
                 let include_trackpad: Bool?
             }
 
-            let args = (try? JSONDecoder().decode(StartArgs.self, from: Data(argumentsJSON.utf8)))
+            let args = try? JSONDecoder().decode(StartArgs.self, from: Data(argumentsJSON.utf8))
 
             if let duration = args?.duration_minutes {
                 self.selectedDuration = min(max(duration, 1), 30)
@@ -616,8 +912,17 @@ extension WipextensionDroplet: MCPToolProviding {
 
             self.startCleaning()
 
+            let statusText: String
+            if self.isCleaning {
+                statusText = "cleaning_started"
+            } else if self.mode.locksKeyboard && (self.host?.permissions.status(for: .accessibility) != .granted) {
+                statusText = "accessibility_permission_required"
+            } else {
+                statusText = "failed_to_start"
+            }
+
             let result: [String: Any] = [
-                "status": "cleaning_started",
+                "status": statusText,
                 "is_cleaning": self.isCleaning,
                 "duration_minutes": self.selectedDuration,
                 "remaining_seconds": self.remainingSeconds,
@@ -756,6 +1061,7 @@ extension DropletKeyboardShortcut {
                        &length,
                        &chars)
 
+        guard length > 0 else { return nil }
         return String(utf16CodeUnits: chars, count: length).uppercased()
     }
 }

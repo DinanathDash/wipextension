@@ -1,4 +1,6 @@
-# Acknowledgements
+# Notices
+
+Wipextension is licensed under the MIT License: see [LICENSE](LICENSE).
 
 ## Stay Awake Design Language & Minute Tape Scrubber
 
@@ -11,6 +13,3 @@ Wipextension adapts the minute tape scrubber design language and velocity model 
 
 The minute ruler mechanics, Canvas rendering techniques, haptic detent feedback integration, scrub energy bloom model, and adaptive typography were adapted from Jordy's Stay Awake implementation for Droppy.
 
-## Wipextension License
-
-Wipextension is created by Dinanath Dash and licensed under the MIT License. See [LICENSE](LICENSE) for details.

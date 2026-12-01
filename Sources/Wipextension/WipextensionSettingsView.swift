@@ -4,7 +4,7 @@
 //
 
 import AppKit
-import DroppyKit
+@_weakLinked import DroppyKit
 import SwiftUI
 
 /// Settings pane for Wipextension conforming to DroppyKit guidelines.
@@ -15,14 +15,14 @@ struct WipextensionSettingsView: View {
     private var modeBinding: Binding<CleaningMode> {
         Binding(
             get: { droplet.mode },
-            set: { droplet.mode = $0 }
+            set: { droplet.updateMode($0) }
         )
     }
 
     private var includeTrackpadBinding: Binding<Bool> {
         Binding(
             get: { droplet.includeTrackpad },
-            set: { droplet.includeTrackpad = $0 }
+            set: { droplet.updateIncludeTrackpad($0) }
         )
     }
 
@@ -62,12 +62,14 @@ struct WipextensionSettingsView: View {
                         Text(modeOption.title)
                     }
                 }
+                .disabled(droplet.isCleaning)
 
                 DropletToggleRow(
                     title: "Clean trackpad",
                     subtitle: "Lock the built-in trackpad along with the keyboard. External mice remain active.",
                     isOn: includeTrackpadBinding
                 )
+                .disabled(droplet.isCleaning || !droplet.mode.locksKeyboard)
 
                 settingsUnifiedPickerRow(
                     title: "Default timer duration",
@@ -80,7 +82,7 @@ struct WipextensionSettingsView: View {
                     Text(minutes == 1 ? "1 minute" : "\(minutes) minutes")
                 }
 
-                DropletControlRow(title: "Keyboard Shortcuts", infoTip: "Every shortcut lives on the Shortcuts page.") {
+                DropletControlRow(title: "Keyboard shortcuts", infoTip: "Every shortcut lives on the Shortcuts page.") {
                     Button {
                         droplet.openShortcuts()
                     } label: {
@@ -102,10 +104,18 @@ struct WipextensionSettingsView: View {
                         currentShortcut = droplet.currentShortcut()
                     }
                 }
+
+                DropletControlRow(
+                    title: "Emergency unlock",
+                    infoTip: "Always works during a cleaning session, even if your custom shortcut is cleared."
+                ) {
+                    Text("Press ⎋ 5 times")
+                        .foregroundStyle(.secondary)
+                }
             }
         }
 
-            // Credits Section (Separate, styled after DropClip's credits card)
+            // Credits Section
             DropletSettingsSection {
                 settingsSectionHeader("Credits")
             } content: {
@@ -117,6 +127,7 @@ struct WipextensionSettingsView: View {
                         Button(String(localized: "Acknowledgements")) {
                             droplet.openAcknowledgements()
                         }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
