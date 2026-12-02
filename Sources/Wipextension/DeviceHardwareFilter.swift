@@ -188,10 +188,6 @@ enum DeviceHardwareFilter {
     }
 
     private static func isBuiltInHardware(_ entry: io_registry_entry_t, ioClass: String) -> Bool {
-        if ioClass.contains("applemultitouchtrackpad") || ioClass.contains("applemultitouchdevice") {
-            return true
-        }
-
         var current: io_registry_entry_t = entry
         var ownsCurrent = false
         for _ in 0..<4 {
@@ -199,9 +195,11 @@ enum DeviceHardwareFilter {
             let mtBuiltIn = boolProperty(current, key: "MT Built-In")
             let product = stringProperty(current, key: "Product").lowercased()
             let transport = stringProperty(current, key: "Transport").lowercased()
+            let currentClass = stringProperty(current, key: "IOClass").lowercased()
 
             if builtIn || mtBuiltIn || product.contains("internal")
-                || ((transport == "fifo" || transport == "spi") && product.contains("trackpad")) {
+                || ((transport == "fifo" || transport == "spi")
+                    && (product.contains("trackpad") || currentClass.contains("multitouch") || ioClass.contains("multitouch"))) {
                 if ownsCurrent { IOObjectRelease(current) }
                 return true
             }

@@ -73,7 +73,7 @@ struct WipextensionSettingsView: View {
 
                 settingsUnifiedPickerRow(
                     title: "Default timer duration",
-                    subtitle: "Default duration (1–30 minutes) used for sessions and global shortcuts.",
+                    subtitle: "Default duration (1 to 30 minutes) used for sessions and global shortcuts.",
                     options: durationOptions,
                     groupPosition: .middle,
                     isSelected: { $0 == defaultDurationBinding.wrappedValue },

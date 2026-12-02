@@ -103,6 +103,8 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     private var countdownTask: Task<Void, Never>?
     private var unlockConfirmationTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
+    private var startTask: Task<Void, Never>?
+    private var isStarting: Bool = false
     private let shelfWidgetLayoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
     public var defaultToggleShortcut: DropletKeyboardShortcut {
@@ -131,6 +133,9 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func deactivate() {
+        startTask?.cancel()
+        startTask = nil
+        isStarting = false
         permissionTask?.cancel()
         permissionTask = nil
         unlockConfirmationTask?.cancel()
@@ -158,17 +163,17 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func updateMode(_ newMode: CleaningMode) {
-        guard !isCleaning, newMode != mode else { return }
+        guard !isCleaning, !isStarting, newMode != mode else { return }
         mode = newMode
     }
 
     public func updateIncludeTrackpad(_ newValue: Bool) {
-        guard !isCleaning, newValue != includeTrackpad else { return }
+        guard !isCleaning, !isStarting, newValue != includeTrackpad else { return }
         includeTrackpad = newValue
     }
 
     public func toggleCleaning() {
-        if isCleaning {
+        if isCleaning || isStarting {
             stopCleaning()
         } else {
             startCleaning()
@@ -176,7 +181,37 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func startCleaning() {
-        guard !isCleaning else { return }
+        guard !isCleaning, !isStarting else { return }
+        isStarting = true
+        startTask?.cancel()
+        startTask = Task { @MainActor [weak self] in
+            await self?.performStartCleaning()
+        }
+    }
+
+    internal func startCleaningAndWait() async {
+        if let existingTask = startTask, isStarting {
+            await existingTask.value
+            return
+        }
+        guard !isCleaning, !isStarting else { return }
+        isStarting = true
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performStartCleaning()
+        }
+        startTask = task
+        await task.value
+    }
+
+    private func performStartCleaning() async {
+        guard !Task.isCancelled, isStarting, !isCleaning else {
+            if !Task.isCancelled {
+                isStarting = false
+                startTask = nil
+            }
+            return
+        }
 
         permissionTask?.cancel()
         permissionTask = nil
@@ -184,10 +219,15 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         unlockConfirmationTask = nil
         isShowingUnlockConfirmation = false
 
+        let totalSeconds = selectedDuration * 60
+        var sessionEndsAt = Date().addingTimeInterval(TimeInterval(totalSeconds))
+
         // Display-only mode uses overlay panels and needs no Accessibility event tap.
         if mode.locksKeyboard {
             let status = host?.permissions.status(for: .accessibility) ?? .notDetermined
             if status != .granted {
+                isStarting = false
+                startTask = nil
                 WipextensionHUD.presentAccessibilityNeeded(host: host) { [weak self] in
                     self?.host?.permissions.openSystemSettings(for: .accessibility)
                 }
@@ -213,20 +253,45 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             }
 
             let shortcut = host?.shortcuts.currentShortcut(id: "toggle")
-            let hardwareSnapshot = includeTrackpad ? DeviceHardwareFilter.captureSnapshot() : .empty
+            let shouldIncludeTrackpad = includeTrackpad
+            let hardwareSnapshot: DeviceHardwareSnapshot
+            if shouldIncludeTrackpad {
+                hardwareSnapshot = await Task.detached(priority: .userInitiated) {
+                    DeviceHardwareFilter.captureSnapshot()
+                }.value
+                guard !Task.isCancelled, isStarting, !isCleaning, host != nil else {
+                    if !Task.isCancelled {
+                        isStarting = false
+                        startTask = nil
+                    }
+                    return
+                }
+            } else {
+                hardwareSnapshot = .empty
+            }
+
+            sessionEndsAt = Date().addingTimeInterval(TimeInterval(totalSeconds))
             let tapController = CleaningEventTap(
-                includeTrackpad: includeTrackpad,
+                includeTrackpad: shouldIncludeTrackpad,
                 hardwareSnapshot: hardwareSnapshot,
                 shortcut: shortcut,
+                endsAt: sessionEndsAt,
                 onEmergencyUnlock: { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.host?.log.info("Emergency 5x Escape unlock triggered.")
                         self?.stopCleaning()
                     }
+                },
+                onSessionExpired: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.stopCleaning(completedNaturally: true)
+                    }
                 }
             )
 
             guard tapController.start() else {
+                isStarting = false
+                startTask = nil
                 host?.log.error("Failed to create CGEventTap; aborting cleaning start.")
                 WipextensionHUD.presentTapFailed(host: host)
                 return
@@ -244,10 +309,11 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             )
         }
 
-        let totalSeconds = selectedDuration * 60
+        isStarting = false
+        startTask = nil
         isCleaning = true
         remainingSeconds = totalSeconds
-        cleaningEndsAt = Date().addingTimeInterval(TimeInterval(totalSeconds))
+        cleaningEndsAt = sessionEndsAt
         host?.log.info("Started Wipextension in \(self.mode.rawValue) mode for \(self.selectedDuration) minutes.")
 
         registerSystemSafetyObservers()
@@ -267,6 +333,9 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func stopCleaning(completedNaturally: Bool = false) {
+        startTask?.cancel()
+        startTask = nil
+        isStarting = false
         guard isCleaning else { return }
 
         brightnessController.hideOverlays()
@@ -436,18 +505,11 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
     }
 
     private func layoutTraits(forCleaning cleaning: Bool) -> ShelfWidgetLayoutTraits {
-        if cleaning {
-            return ShelfWidgetLayoutTraits(
-                single: ShelfWidgetModeSize(width: 350, contentHeight: WipextensionWidget.runningSoloContentHeight),
-                split: ShelfWidgetModeSize(width: 175, contentHeight: WipextensionWidget.idleSplitContentHeight),
-                header: ShelfWidgetHeaderTraits(
-                    height: WipextensionWidget.runningHeaderHeight,
-                    besideExtent: 78
-                )
-            )
-        }
-        return ShelfWidgetLayoutTraits(
-            single: ShelfWidgetModeSize(width: 350, contentHeight: WipextensionWidget.idleSoloContentHeight),
+        ShelfWidgetLayoutTraits(
+            single: ShelfWidgetModeSize(
+                width: 350,
+                contentHeight: cleaning ? WipextensionWidget.runningSoloContentHeight : WipextensionWidget.idleSoloContentHeight
+            ),
             split: ShelfWidgetModeSize(width: 175, contentHeight: WipextensionWidget.idleSplitContentHeight)
         )
     }

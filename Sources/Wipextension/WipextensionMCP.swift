@@ -12,7 +12,7 @@ extension WipextensionDroplet: MCPToolProviding {
             DropletMCPTool(
                 name: "start_cleaning",
                 title: "Start cleaning",
-                summary: "Locks keyboard input, trackpad gestures, and optionally dims displays to clean the Mac. Takes duration in minutes (1–30), mode ('keyboard', 'display', or 'both'), and include_trackpad (boolean).",
+                summary: "Locks keyboard input, trackpad gestures, and optionally dims displays to clean the Mac. Takes duration in minutes (1 to 30), mode ('keyboard', 'display', or 'both'), and include_trackpad (boolean).",
                 inputSchemaJSON: """
                 {
                   "type": "object",
@@ -84,7 +84,7 @@ extension WipextensionDroplet: MCPToolProviding {
                 self.includeTrackpad = trackpad
             }
 
-            self.startCleaning()
+            await self.startCleaningAndWait()
 
             let statusText: String
             if self.isCleaning {

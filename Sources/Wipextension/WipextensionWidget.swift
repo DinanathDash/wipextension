@@ -16,7 +16,6 @@ struct WipextensionWidget: View {
     nonisolated static let idleSoloContentHeight: CGFloat = 108
     nonisolated static let idleSplitContentHeight: CGFloat = 96
     nonisolated static let runningSoloContentHeight: CGFloat = 40
-    nonisolated static let runningHeaderHeight: CGFloat = DroppyWashSize.wrapped + 4
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var modeNoticeTimer: Task<Void, Never>?
@@ -58,7 +57,7 @@ struct WipextensionWidget: View {
         }
         .animation(internalAnimation, value: droplet.isCleaning)
         .padding(context.contentInsets)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isCompact && droplet.isCleaning ? .center : .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: droplet.isCleaning ? .center : .topLeading)
         .allowsHitTesting(!context.isShelfTransitioning)
         .onChange(of: droplet.isCleaning) { _, cleaning in
             if cleaning {
@@ -78,23 +77,23 @@ struct WipextensionWidget: View {
     private var runningLayout: some View {
         Group {
             if let wrap = context.notchWrap {
-                let buttonSize = context.headerWashControlSize + 4
-                ShelfWidgetNotchWrapRow(wrap) {
-                    runningControls(diameter: buttonSize, spacing: DroppySpacing.sm)
-                } trailing: {
-                    runningTimer(fontSize: 32)
+                let buttonSize = DroppyWashSize.wrapped
+                VStack(alignment: .leading, spacing: DroppySpacing.xs) {
+                    ShelfWidgetNotchWrapRow(wrap) {
+                        runningControls(diameter: buttonSize, spacing: DroppySpacing.sm)
+                    } trailing: {
+                        runningTimer(fontSize: 32)
+                    }
+
+                    unlockHintLabel
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                let buttonSize = context.washControlSize + 4
+                let buttonSize = context.washControlSize
                 HStack(spacing: DroppySpacing.sm) {
                     runningControls(diameter: buttonSize, spacing: DroppySpacing.sm)
 
-                    Text(droplet.unlockHintText)
-                        .font(.system(size: metrics.captionTextSize, weight: .medium))
-                        .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .minimumScaleFactor(0.75)
+                    unlockHintLabel
 
                     Spacer(minLength: DroppySpacing.xs)
 
@@ -106,11 +105,20 @@ struct WipextensionWidget: View {
         }
     }
 
+    private var unlockHintLabel: some View {
+        Text(droplet.unlockHintText)
+            .font(.system(size: metrics.captionTextSize, weight: .medium))
+            .foregroundStyle(AdaptiveColors.notchSurfaceTertiaryText)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .minimumScaleFactor(0.75)
+    }
+
     // MARK: - Paired Running Layout (Center Row)
 
     private var pairedRunningLayout: some View {
         let isTight = metrics.density == .tight
-        let buttonSize = isTight ? DroppyWashSize.paired + 2 : DroppyWashSize.solo
+        let buttonSize = isTight ? DroppyWashSize.paired : DroppyWashSize.solo
         let timerSize: CGFloat = isTight ? metrics.figureTextSize + 4 : 28
 
         return VStack(spacing: 0) {

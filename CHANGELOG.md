@@ -4,7 +4,7 @@
 - Added keyboard, display, and combined cleaning modes with mode-colored accents and notices.
 - Added unobtrusive full-screen black cleaning overlays across all connected displays.
 - Added an optional built-in trackpad lock that keeps external USB and Bluetooth mice active.
-- Added a 1–30 minute scrollable minute tape scrubber with haptic detent feedback.
+- Added a 1 to 30 minute scrollable minute tape scrubber with haptic detent feedback.
 - Added a compact slim running HUD strip in solo shelf mode (`ShelfWidgetDynamicLayoutProviding`) and a centered running row in paired shelf mode, with smooth in-card transitions.
 - Redesigned paired shelf mode into a two-row layout with a compact minute tape scrubber on top and matching start/stop controls, mode toggle, and interchangeable timer/status readout below.
 - Standardized shelf, HUD, and overlay controls on DroppyKit button styles (`DroppyWashPillButtonStyle`, `DroppyWashCircleButtonStyle`, `DropletHUDCard`, and `DroppyQuietButtonStyle`).

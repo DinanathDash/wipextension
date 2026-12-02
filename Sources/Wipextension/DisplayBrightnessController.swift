@@ -1,4 +1,3 @@
-// droppykit-lint: allow-file own-window: unobtrusive borderless non-activating black cleaning overlay panels shown over each display only while display cleaning is active, covering both built-in and external monitors without private DisplayServices APIs; closed in stopCleaning() and deactivate().
 //
 //  DisplayBrightnessController.swift
 //  Wipextension
@@ -97,6 +96,7 @@ final class DisplayBrightnessController {
     }
 }
 
+// droppykit-lint: allow own-window: unobtrusive borderless non-activating black cleaning overlay panels shown over each display only while display cleaning is active, covering both built-in and external monitors without private DisplayServices APIs; closed in stopCleaning() and deactivate().
 private final class CleaningOverlayPanel: NSPanel {
     private let allowsEscapeKey: Bool
     private let onEscapeUnlock: @MainActor () -> Void

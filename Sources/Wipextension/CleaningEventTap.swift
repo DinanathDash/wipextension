@@ -13,19 +13,21 @@ import Foundation
 /// input filtering never blocks Droppy's main UI thread or runs synchronous IOKit/AppKit work.
 final class CleaningEventTap: @unchecked Sendable {
     private static let senderIDField = CGEventField(rawValue: 87)!
-    private static let touchMouseSubtype: Int64 = 3 // NX_SUBTYPE_MOUSE_TOUCH
 
     private let includeTrackpad: Bool
     private let hardwareSnapshot: DeviceHardwareSnapshot
     private let shortcutKeyCode: UInt16?
     private let shortcutModifierMask: CGEventFlags
     private let shortcutTargetFlags: CGEventFlags
+    private let endsAtAbsoluteTime: CFAbsoluteTime
     private let onEmergencyUnlock: @Sendable () -> Void
+    private let onSessionExpired: @Sendable () -> Void
 
     private let stateLock = NSLock()
     private let exitGroup = DispatchGroup()
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var sessionTimer: CFRunLoopTimer?
     private var runLoop: CFRunLoop?
     private var thread: Thread?
     private var isStopped: Bool = false
@@ -33,17 +35,23 @@ final class CleaningEventTap: @unchecked Sendable {
     /// Tap-thread-only state (zero locks).
     private var deviceIsBuiltInCache: [UInt64: Bool]
     private var lastPointerWasBuiltIn: Bool = false
+    private var hasSeenExternalPointer: Bool
     private var escapePressTimestamps: [UInt64] = []
 
     init(
         includeTrackpad: Bool,
         hardwareSnapshot: DeviceHardwareSnapshot,
         shortcut: DropletKeyboardShortcut?,
-        onEmergencyUnlock: @escaping @Sendable () -> Void
+        endsAt: Date,
+        onEmergencyUnlock: @escaping @Sendable () -> Void,
+        onSessionExpired: @escaping @Sendable () -> Void
     ) {
         self.includeTrackpad = includeTrackpad
         self.hardwareSnapshot = hardwareSnapshot
+        self.endsAtAbsoluteTime = endsAt.timeIntervalSinceReferenceDate
         self.onEmergencyUnlock = onEmergencyUnlock
+        self.onSessionExpired = onSessionExpired
+        self.hasSeenExternalPointer = !hardwareSnapshot.externalMouseIDs.isEmpty
 
         var initialCache: [UInt64: Bool] = [:]
         for id in hardwareSnapshot.builtInTrackpadIDs {
@@ -131,9 +139,26 @@ final class CleaningEventTap: @unchecked Sendable {
                 return
             }
 
+            // Self-stop the tap at session end on its own run loop so input never stays locked if main hangs.
+            let timer = CFRunLoopTimerCreateWithHandler(
+                kCFAllocatorDefault,
+                self.endsAtAbsoluteTime,
+                0,
+                0,
+                0
+            ) { [weak self] _ in
+                guard let self else { return }
+                if self.stopFromTapThread() {
+                    self.onSessionExpired()
+                }
+            }
+
             self.stateLock.lock()
             if self.isStopped {
                 self.stateLock.unlock()
+                if let timer {
+                    CFRunLoopTimerInvalidate(timer)
+                }
                 CFMachPortInvalidate(machPort)
                 created = false
                 ready.signal()
@@ -142,9 +167,13 @@ final class CleaningEventTap: @unchecked Sendable {
             self.runLoop = currentLoop
             self.tap = machPort
             self.runLoopSource = source
+            self.sessionTimer = timer
             self.stateLock.unlock()
 
             CFRunLoopAddSource(currentLoop, source, .commonModes)
+            if let timer {
+                CFRunLoopAddTimer(currentLoop, timer, .commonModes)
+            }
             CGEvent.tapEnable(tap: machPort, enable: true)
 
             created = true
@@ -172,10 +201,15 @@ final class CleaningEventTap: @unchecked Sendable {
         let activeTap = tap
         let activeLoop = runLoop
         let activeThread = thread
+        let activeTimer = sessionTimer
+        sessionTimer = nil
         stateLock.unlock()
 
         if let activeTap {
             CGEvent.tapEnable(tap: activeTap, enable: false)
+        }
+        if let activeTimer {
+            CFRunLoopTimerInvalidate(activeTimer)
         }
         if let activeLoop {
             CFRunLoopPerformBlock(activeLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
@@ -192,19 +226,59 @@ final class CleaningEventTap: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    private func stopFromTapThread() -> Bool {
+        stateLock.lock()
+        guard !isStopped else {
+            stateLock.unlock()
+            return false
+        }
+        isStopped = true
+        let activeTap = tap
+        let activeLoop = runLoop
+        let activeTimer = sessionTimer
+        sessionTimer = nil
+        stateLock.unlock()
+
+        if let activeTap {
+            CGEvent.tapEnable(tap: activeTap, enable: false)
+        }
+        if let activeTimer {
+            CFRunLoopTimerInvalidate(activeTimer)
+        }
+        if let activeLoop {
+            CFRunLoopPerformBlock(activeLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+                self?.cleanupOnTapThread()
+                CFRunLoopStop(activeLoop)
+            }
+            CFRunLoopWakeUp(activeLoop)
+        } else {
+            cleanupOnTapThread()
+        }
+        return true
+    }
+
     private func cleanupOnTapThread() {
         stateLock.lock()
         let activeTap = tap
         let activeSource = runLoopSource
+        let activeTimer = sessionTimer
         let activeLoop = runLoop
         tap = nil
         runLoopSource = nil
+        sessionTimer = nil
         runLoop = nil
         thread = nil
         stateLock.unlock()
 
         if let activeTap {
             CGEvent.tapEnable(tap: activeTap, enable: false)
+        }
+        if let activeTimer {
+            if let activeLoop {
+                CFRunLoopRemoveTimer(activeLoop, activeTimer, .commonModes)
+            }
+            CFRunLoopTimerInvalidate(activeTimer)
         }
         if let activeSource, let activeLoop {
             CFRunLoopRemoveSource(activeLoop, activeSource, .commonModes)
@@ -225,6 +299,13 @@ final class CleaningEventTap: @unchecked Sendable {
         stateLock.unlock()
 
         guard !stopped else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if CFAbsoluteTimeGetCurrent() >= endsAtAbsoluteTime {
+            if stopFromTapThread() {
+                onSessionExpired()
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -260,7 +341,10 @@ final class CleaningEventTap: @unchecked Sendable {
                 escapePressTimestamps.append(now)
                 if escapePressTimestamps.count >= 5 {
                     escapePressTimestamps.removeAll()
-                    onEmergencyUnlock()
+                    // Disable on the tap thread first so a hung main thread never leaves input locked.
+                    if stopFromTapThread() {
+                        onEmergencyUnlock()
+                    }
                     return nil
                 }
             }
@@ -276,7 +360,7 @@ final class CleaningEventTap: @unchecked Sendable {
         }
 
         if includeTrackpad && Self.isPointerOrGestureEvent(type) {
-            if shouldBlockPointerEvent(type: type, event: event) {
+            if shouldBlockPointerEvent(event: event) {
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -285,22 +369,7 @@ final class CleaningEventTap: @unchecked Sendable {
         return Unmanaged.passUnretained(event)
     }
 
-    private func shouldBlockPointerEvent(type: CGEventType, event: CGEvent) -> Bool {
-        if type.rawValue == 29 {
-            lastPointerWasBuiltIn = true
-            return true
-        }
-        if type == .scrollWheel && event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
-            lastPointerWasBuiltIn = true
-            return true
-        }
-
-        let subtype = event.getIntegerValueField(.mouseEventSubtype)
-        if subtype == Self.touchMouseSubtype {
-            lastPointerWasBuiltIn = true
-            return true
-        }
-
+    private func shouldBlockPointerEvent(event: CGEvent) -> Bool {
         let senderID = UInt64(bitPattern: event.getIntegerValueField(Self.senderIDField))
         if senderID != 0 {
             let isBuiltIn: Bool
@@ -321,15 +390,19 @@ final class CleaningEventTap: @unchecked Sendable {
                 isBuiltIn = resolved
             }
             lastPointerWasBuiltIn = isBuiltIn
+            if !isBuiltIn {
+                hasSeenExternalPointer = true
+            }
             return isBuiltIn
         }
 
-        // senderID == 0: tap-to-click or synthesized mouse events from the built-in trackpad
+        // senderID == 0: tap-to-click, gestures, or continuous/momentum scroll without a sender ID.
+        // Only block when a built-in trackpad is present and input isn't coming from an active external device.
         let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
-        if sourcePID == 0 && (lastPointerWasBuiltIn || hardwareSnapshot.externalMouseIDs.isEmpty) {
-            return true
+        guard sourcePID == 0, !hardwareSnapshot.builtInTrackpadIDs.isEmpty else {
+            return false
         }
-        return false
+        return lastPointerWasBuiltIn || !hasSeenExternalPointer
     }
 
     private static func isPointerOrGestureEvent(_ type: CGEventType) -> Bool {
