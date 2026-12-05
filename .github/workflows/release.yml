@@ -27,7 +27,7 @@ jobs:
 
           with open('droplet.json', 'r') as f:
               droplet_meta = json.load(f)
-          droplet_name = droplet_meta.get('name', 'Wipextension')
+          droplet_name = droplet_meta.get('name', 'KeyWipe')
 
           with open('CHANGELOG.md', 'r') as f:
               content = f.read()

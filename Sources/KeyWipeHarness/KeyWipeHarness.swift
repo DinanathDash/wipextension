@@ -1,5 +1,5 @@
 //
-//  WipextensionHarness.swift
+//  KeyWipeHarness.swift
 //
 //  Run with: droppykit run
 //
@@ -9,9 +9,9 @@
 
 import DroppyKit
 import DroppyKitHarness
-import Wipextension
+import KeyWipe
 
 @main
-struct WipextensionHarness: DropletHarnessApp {
-    static func makeDroplet() -> any Droplet { WipextensionDroplet() }
+struct KeyWipeHarness: DropletHarnessApp {
+    static func makeDroplet() -> any Droplet { KeyWipeDroplet() }
 }

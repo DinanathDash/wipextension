@@ -1,6 +1,6 @@
 //
 //  KeyboardShortcutFormatting.swift
-//  Wipextension
+//  KeyWipe
 //
 
 import AppKit

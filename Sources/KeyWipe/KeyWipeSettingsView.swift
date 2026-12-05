@@ -1,15 +1,15 @@
 //
-//  WipextensionSettingsView.swift
-//  Wipextension
+//  KeyWipeSettingsView.swift
+//  KeyWipe
 //
 
 import AppKit
 @_weakLinked import DroppyKit
 import SwiftUI
 
-/// Settings pane for Wipextension conforming to DroppyKit guidelines.
-struct WipextensionSettingsView: View {
-    @ObservedObject var droplet: WipextensionDroplet
+/// Settings pane for KeyWipe conforming to DroppyKit guidelines.
+struct KeyWipeSettingsView: View {
+    @ObservedObject var droplet: KeyWipeDroplet
     @State private var currentShortcut: DropletKeyboardShortcut?
 
     private var modeBinding: Binding<CleaningMode> {
@@ -56,20 +56,22 @@ struct WipextensionSettingsView: View {
                     groupPosition: .top,
                     isSelected: { $0 == modeBinding.wrappedValue },
                     action: { modeBinding.wrappedValue = $0 }
-                ) { modeOption, _, _ in
-                    HStack(spacing: 6) {
-                        Image(systemName: modeOption.icon)
-                        Text(modeOption.title)
-                    }
+                ) { modeOption, isSelected, isEnabled in
+                    settingsUnifiedSegmentLabel(
+                        icon: modeOption.icon,
+                        title: modeOption.title,
+                        isSelected: isSelected,
+                        isEnabled: isEnabled
+                    )
                 }
-                .disabled(droplet.isCleaning)
+                .disabled(droplet.isBusy)
 
                 DropletToggleRow(
                     title: "Clean trackpad",
                     subtitle: "Lock the built-in trackpad along with the keyboard. External mice remain active.",
                     isOn: includeTrackpadBinding
                 )
-                .disabled(droplet.isCleaning || !droplet.mode.locksKeyboard)
+                .disabled(droplet.isBusy || !droplet.mode.locksKeyboard)
 
                 settingsUnifiedPickerRow(
                     title: "Default timer duration",
@@ -78,8 +80,13 @@ struct WipextensionSettingsView: View {
                     groupPosition: .middle,
                     isSelected: { $0 == defaultDurationBinding.wrappedValue },
                     action: { defaultDurationBinding.wrappedValue = $0 }
-                ) { minutes, _, _ in
-                    Text(minutes == 1 ? "1 minute" : "\(minutes) minutes")
+                ) { minutes, isSelected, isEnabled in
+                    settingsUnifiedSegmentLabel(
+                        icon: "clock.fill",
+                        title: minutes == 1 ? "1 minute" : "\(minutes) minutes",
+                        isSelected: isSelected,
+                        isEnabled: isEnabled
+                    )
                 }
 
                 DropletControlRow(title: "Keyboard shortcuts", infoTip: "Every shortcut lives on the Shortcuts page.") {
@@ -122,7 +129,7 @@ struct WipextensionSettingsView: View {
                 DropletSettingsCard {
                     DropletControlRow(
                         title: String(localized: "Based on Stay Awake by Jordy Spruit"),
-                        infoTip: String(localized: "Wipextension adapts the minute tape design language from Droppy's Stay Awake with permission from Jordy Spruit.")
+                        infoTip: String(localized: "KeyWipe adapts the minute tape design language from Droppy's Stay Awake with permission from Jordy Spruit.")
                     ) {
                         Button(String(localized: "Acknowledgements")) {
                             droplet.openAcknowledgements()

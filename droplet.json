@@ -1,10 +1,10 @@
 {
-  "id": "wipextension",
-  "name": "Wipextension",
-  "version": "1.1.0",
+  "id": "keywipe",
+  "name": "KeyWipe",
+  "version": "1.1.1",
   "summary": "Clean your Mac's screen, keyboard, and trackpad safely.",
-  "description": "Block keyboard input, lock built-in trackpad gestures, and black out your displays so you can wipe and clean your Mac safely.",
-  "category": "Productivity",
+  "description": "Block keyboard input, lock built-in trackpad gestures, and black out your displays so you can wipe and clean your Mac safely. Adjust default mode, trackpad lock, and shortcuts in Droppy Settings -> Droplets.",
+  "category": "productivity",
   "kit": {
     "abi": 1,
     "minAPI": "1.26.0"
@@ -21,9 +21,10 @@
   "surfaces": [
     "shelf-widget",
     "live-activity",
-    "settings-pane"
+    "settings-pane",
+    "hud"
   ],
-  "icon": "Wipextension.icon",
+  "icon": "KeyWipe.icon",
   "creator": {
     "name": "Dinanath Dash",
     "kind": "community",
@@ -32,7 +33,7 @@
     "gitlab": "DinanathDash"
   },
   "source": {
-    "repository": "https://gitlab.com/droppyformac1/droplets/-/tree/main/droplets/wipextension",
+    "repository": "https://gitlab.com/droppyformac1/droplets/-/tree/main/droplets/keywipe",
     "license": "MIT"
   },
   "screenshots": [],

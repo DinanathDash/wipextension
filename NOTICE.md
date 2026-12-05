@@ -1,10 +1,10 @@
 # Notices
 
-Wipextension is licensed under the MIT License: see [LICENSE](LICENSE).
+KeyWipe is licensed under the MIT License: see [LICENSE](LICENSE).
 
 ## Stay Awake Design Language & Minute Tape Scrubber
 
-Wipextension adapts the minute tape scrubber design language and velocity model from **Stay Awake**, developed by **Jordy Spruit** (creator of Droppy), with permission.
+KeyWipe adapts the minute tape scrubber design language and velocity model from **Stay Awake**, developed by **Jordy Spruit** (creator of Droppy), with permission.
 
 - **Author:** Jordy Spruit
 - **App:** Droppy (Stay Awake / Pomodoro)

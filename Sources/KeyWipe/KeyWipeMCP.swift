@@ -1,12 +1,12 @@
 //
-//  WipextensionMCP.swift
-//  Wipextension
+//  KeyWipeMCP.swift
+//  KeyWipe
 //
 
 @_weakLinked import DroppyKit
 import Foundation
 
-extension WipextensionDroplet: MCPToolProviding {
+extension KeyWipeDroplet: MCPToolProviding {
     public var mcpTools: [DropletMCPTool] {
         [
             DropletMCPTool(
@@ -45,7 +45,7 @@ extension WipextensionDroplet: MCPToolProviding {
             DropletMCPTool(
                 name: "get_status",
                 title: "Get cleaning status",
-                summary: "Returns the current state of Wipextension including whether cleaning is active, remaining seconds, selected mode, and trackpad lock state."
+                summary: "Returns the current state of KeyWipe including whether cleaning is active, remaining seconds, selected mode, and trackpad lock state."
             )
         ]
     }
@@ -53,10 +53,10 @@ extension WipextensionDroplet: MCPToolProviding {
     public func performMCPTool(named name: String, argumentsJSON: String) async throws -> String {
         switch name {
         case "start_cleaning":
-            if self.isCleaning {
+            if self.isBusy {
                 let result: [String: Any] = [
-                    "status": "already_cleaning",
-                    "is_cleaning": true,
+                    "status": self.isCleaning ? "already_cleaning" : "already_starting",
+                    "is_cleaning": self.isCleaning,
                     "duration_minutes": self.selectedDuration,
                     "remaining_seconds": self.remainingSeconds,
                     "mode": self.mode.rawValue,
@@ -75,16 +75,16 @@ extension WipextensionDroplet: MCPToolProviding {
             let args = try? JSONDecoder().decode(StartArgs.self, from: Data(argumentsJSON.utf8))
 
             if let duration = args?.duration_minutes {
-                self.selectedDuration = min(max(duration, 1), 30)
+                self.updateSelectedDuration(duration)
             }
             if let modeRaw = args?.mode, let parsedMode = CleaningMode(rawValue: modeRaw) {
-                self.mode = parsedMode
+                self.updateMode(parsedMode)
             }
             if let trackpad = args?.include_trackpad {
-                self.includeTrackpad = trackpad
+                self.updateIncludeTrackpad(trackpad)
             }
 
-            await self.startCleaningAndWait()
+            await self.startCleaningAndWait(isInteractive: false)
 
             let statusText: String
             if self.isCleaning {
@@ -131,7 +131,7 @@ extension WipextensionDroplet: MCPToolProviding {
 
         default:
             throw NSError(
-                domain: "WipextensionMCP",
+                domain: "KeyWipeMCP",
                 code: 404,
                 userInfo: [NSLocalizedDescriptionKey: "Unknown MCP tool named '\(name)'."]
             )

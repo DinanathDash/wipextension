@@ -1,12 +1,12 @@
 //
 //  CleaningMode.swift
-//  Wipextension
+//  KeyWipe
 //
 
 import Foundation
 import SwiftUI
 
-/// Available cleaning modes supported by Wipextension.
+/// Available cleaning modes supported by KeyWipe.
 public enum CleaningMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case keyboard = "keyboard"
     case display = "display"
@@ -26,7 +26,15 @@ public enum CleaningMode: String, CaseIterable, Identifiable, Codable, Sendable 
         switch self {
         case .keyboard: return "Keyboard"
         case .display: return "Display"
-        case .both: return "Both"
+        case .both: return "All"
+        }
+    }
+
+    public var overlayStatusTitle: String {
+        switch self {
+        case .keyboard: return "Keyboard cleaning active"
+        case .display: return "Display cleaning active"
+        case .both: return "Keyboard & display cleaning active"
         }
     }
 
@@ -59,11 +67,6 @@ public enum CleaningMode: String, CaseIterable, Identifiable, Codable, Sendable 
             // Radiant violet/purple
             return Color(red: 0.75, green: 0.45, blue: 0.98)
         }
-    }
-
-    /// Background wash for pills and circles in this mode.
-    public var pillBackground: Color {
-        accentColor.opacity(0.18)
     }
 
     /// The text displayed in the widget block readout when this mode is selected.

@@ -1,6 +1,6 @@
 //
 //  DeviceHardwareFilter.swift
-//  Wipextension
+//  KeyWipe
 //
 
 import CoreGraphics
@@ -188,9 +188,16 @@ enum DeviceHardwareFilter {
     }
 
     private static func isBuiltInHardware(_ entry: io_registry_entry_t, ioClass: String) -> Bool {
+        let maxDepth = 4
         var current: io_registry_entry_t = entry
         var ownsCurrent = false
-        for _ in 0..<4 {
+        defer {
+            if ownsCurrent {
+                IOObjectRelease(current)
+            }
+        }
+
+        for depth in 0..<maxDepth {
             let builtIn = boolProperty(current, key: "Built-In")
             let mtBuiltIn = boolProperty(current, key: "MT Built-In")
             let product = stringProperty(current, key: "Product").lowercased()
@@ -200,14 +207,17 @@ enum DeviceHardwareFilter {
             if builtIn || mtBuiltIn || product.contains("internal")
                 || ((transport == "fifo" || transport == "spi")
                     && (product.contains("trackpad") || currentClass.contains("multitouch") || ioClass.contains("multitouch"))) {
-                if ownsCurrent { IOObjectRelease(current) }
                 return true
             }
 
+            guard depth + 1 < maxDepth else { break }
+
             var parent: io_registry_entry_t = 0
             let status = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
-            if ownsCurrent { IOObjectRelease(current) }
             guard status == KERN_SUCCESS, parent != 0 else { break }
+            if ownsCurrent {
+                IOObjectRelease(current)
+            }
             current = parent
             ownsCurrent = true
         }

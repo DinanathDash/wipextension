@@ -1,6 +1,6 @@
-# Wipextension
+# KeyWipe
 
-Wipextension is a droplet for [Droppy](https://getdroppy.app) that safely locks your keyboard, blocks built-in trackpad input, and blacks out your displays so you can clean your Mac without unintended keystrokes or clicks.
+KeyWipe is a community droplet for [Droppy](https://getdroppy.app) by [Dinanath Dash](https://dinanath.dev) that safely locks your keyboard, blocks built-in trackpad input, and blacks out your displays so you can clean your Mac without unintended keystrokes or clicks.
 
 ## Features
 
@@ -15,11 +15,12 @@ Wipextension is a droplet for [Droppy](https://getdroppy.app) that safely locks 
 
 ## Usage
 
-1. Open Droppy and add the Wipextension widget to your shelf.
+1. Open Droppy and add the KeyWipe widget to your shelf.
 2. Pick your cleaning mode (**Keyboard**, **Display**, or **Keyboard & Display**) and scroll the tape to set a duration (1 to 30 minutes).
 3. Click **Start cleaning** or press your configured global shortcut (`⌃⌘⎋` by default).
 4. Clean your Mac!
 5. Click **Stop cleaning**, press your unlock shortcut, press **Escape (`⎋`) 5 times rapidly**, or let the countdown finish.
+6. Configure your default target, built-in trackpad lock, default duration, and shortcut in **Droppy Settings -> Droplets**.
 
 ## The surfaces
 
@@ -27,13 +28,13 @@ Wipextension is a droplet for [Droppy](https://getdroppy.app) that safely locks 
 | --- | --- |
 | Shelf widget | `ShelfWidgetProviding`, `ShelfWidgetDynamicLayoutProviding` |
 | Live activity (compact & companion) | `LiveActivityProviding` |
-| Settings pane | `SettingsPaneProviding` |
+| Settings pane (Droppy Settings -> Droplets) | `SettingsPaneProviding` |
 | MCP tools | `MCPToolProviding` |
 
 ## Repository layout
 
 ```
-Sources/Wipextension/           the droplet's code
+Sources/KeyWipe/                the droplet's code
 Assets/                         bundled assets (Creator.png, Legal/)
 CHANGELOG.md                    release history
 NOTICE.md                       attributions and design credits
@@ -44,6 +45,7 @@ droplet.json                    the manifest
 
 ## Notices
 
+- **Author:** [Dinanath Dash](https://dinanath.dev) (`@DinanathDash`).
 - **Stay Awake by Jordy Spruit:** The minute tape scrubber and velocity energy model adapt the design language and mechanics of Droppy's Stay Awake timer, provided by Jordy Spruit with permission. Learn more at [Droppy](https://getdroppy.app).
 - See [NOTICE.md](NOTICE.md) for full attribution.
 

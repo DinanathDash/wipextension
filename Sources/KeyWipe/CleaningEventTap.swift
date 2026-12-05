@@ -1,6 +1,6 @@
 //
 //  CleaningEventTap.swift
-//  Wipextension
+//  KeyWipe
 //
 
 import AppKit
@@ -13,6 +13,9 @@ import Foundation
 /// input filtering never blocks Droppy's main UI thread or runs synchronous IOKit/AppKit work.
 final class CleaningEventTap: @unchecked Sendable {
     private static let senderIDField = CGEventField(rawValue: 87)!
+    private static let sysDefinedSubtypePrimaryField = CGEventField(rawValue: 99)
+    private static let sysDefinedSubtypeSecondaryField = CGEventField(rawValue: 83)
+    private static let auxControlButtonsSubtype: Int64 = 8 // NX_SUBTYPE_AUX_CONTROL_BUTTONS
 
     private let includeTrackpad: Bool
     private let hardwareSnapshot: DeviceHardwareSnapshot
@@ -117,7 +120,7 @@ final class CleaningEventTap: @unchecked Sendable {
                         (1 << 29) // Gesture events
             }
 
-            // droppykit-lint: allow event-tap: Wipextension blocks keyboard keys, modifier/NX_SYSDEFINED media keys, and built-in trackpad pointer events during user-initiated cleaning sessions (which host.shortcuts cannot intercept); runs on its own dedicated thread and tears down in stopCleaning() and deactivate().
+            // droppykit-lint: allow event-tap: KeyWipe blocks keyboard keys, modifier/NX_SYSDEFINED media keys, and built-in trackpad pointer events during user-initiated cleaning sessions (which host.shortcuts cannot intercept); runs on its own dedicated thread and tears down in stopCleaning() and deactivate().
             let machPort = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
@@ -181,7 +184,7 @@ final class CleaningEventTap: @unchecked Sendable {
             CFRunLoopRun()
         }
 
-        bgThread.name = "dev.droppy.wipextension.event-tap"
+        bgThread.name = "dev.droppy.keywipe.event-tap"
         bgThread.qualityOfService = .userInteractive
         stateLock.lock()
         self.thread = bgThread
@@ -316,9 +319,13 @@ final class CleaningEventTap: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        // Consume NX_SYSDEFINED (volume, brightness, media, Spotlight, Dictation, Mission Control).
+        // Consume NX_SYSDEFINED media/volume/brightness aux control events (subtype 8),
+        // while passing through non-media system-defined events (such as external mouse aux buttons, subtype 7).
         if type.rawValue == 14 {
-            return nil
+            if isAuxControlSystemEvent(event) {
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
         }
 
         // Pass modifier state transitions so the global unlock shortcut stays functional
@@ -367,6 +374,64 @@ final class CleaningEventTap: @unchecked Sendable {
         }
 
         return Unmanaged.passUnretained(event)
+    }
+
+    private func isAuxControlSystemEvent(_ event: CGEvent) -> Bool {
+        // Read the NX_SYSDEFINED subtype directly on the tap thread when CoreGraphics exposes it
+        // consistently on both subtype fields, avoiding main-thread hops and off-main NSEvent/TSM crashes.
+        if let primaryField = Self.sysDefinedSubtypePrimaryField,
+           let secondaryField = Self.sysDefinedSubtypeSecondaryField
+        {
+            let primary = event.getIntegerValueField(primaryField)
+            let secondary = event.getIntegerValueField(secondaryField)
+            if primary == secondary {
+                return primary == Self.auxControlButtonsSubtype
+            }
+        }
+
+        // Fallback if the CoreGraphics subtype fields ever disagree: decode NSEvent on the main
+        // thread with a tight timeout so a busy main thread never stalls the HID event tap.
+        final class SubtypeResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int16?
+
+            func set(_ newValue: Int16) {
+                lock.lock()
+                value = newValue
+                lock.unlock()
+            }
+
+            func get() -> Int16? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let box = SubtypeResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        let retainedAddress = UInt(bitPattern: Unmanaged.passRetained(event).toOpaque())
+
+        DispatchQueue.main.async {
+            defer {
+                if let pointer = UnsafeRawPointer(bitPattern: retainedAddress) {
+                    Unmanaged<CGEvent>.fromOpaque(pointer).release()
+                }
+                semaphore.signal()
+            }
+            guard let pointer = UnsafeRawPointer(bitPattern: retainedAddress) else { return }
+            let retainedEvent = Unmanaged<CGEvent>.fromOpaque(pointer).takeUnretainedValue()
+            if let nsEvent = NSEvent(cgEvent: retainedEvent) {
+                box.set(nsEvent.subtype.rawValue)
+            }
+        }
+
+        guard semaphore.wait(timeout: .now() + .milliseconds(15)) == .success,
+              let subtype = box.get()
+        else {
+            return false
+        }
+        return Int64(subtype) == Self.auxControlButtonsSubtype
     }
 
     private func shouldBlockPointerEvent(event: CGEvent) -> Bool {

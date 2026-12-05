@@ -1,6 +1,6 @@
 //
 //  TapeScrubGlow.swift
-//  Wipextension
+//  KeyWipe
 //
 //  Adapted from Droppy's Stay Awake / Pomodoro design reuse kit with
 //  permission from Jordy Spruit (author of Droppy).

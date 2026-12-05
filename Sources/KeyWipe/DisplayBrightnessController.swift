@@ -1,6 +1,6 @@
 //
 //  DisplayBrightnessController.swift
-//  Wipextension
+//  KeyWipe
 //
 
 import AppKit
@@ -14,19 +14,31 @@ import SwiftUI
 final class DisplayBrightnessController {
     private var panels: [CleaningOverlayPanel] = []
     private var screenObserver: NSObjectProtocol?
+    private var keyDownMonitor: Any?
+    private var currentIconName: String = "display"
+    private var currentStatusTitle: String = ""
     private var currentUnlockHint: String = ""
     private var currentAllowsEscapeKey: Bool = false
     private var currentOnStop: (@MainActor () -> Void)?
+    private var escapePressTimestamps: [TimeInterval] = []
+    private var lastHandledEscapeTimestamp: TimeInterval = -1
 
     func showCleaningOverlays(
+        iconName: String,
+        statusTitle: String,
         unlockHint: String,
         allowsEscapeKey: Bool,
         onStop: @escaping @MainActor () -> Void
     ) {
+        currentIconName = iconName
+        currentStatusTitle = statusTitle
         currentUnlockHint = unlockHint
         currentAllowsEscapeKey = allowsEscapeKey
         currentOnStop = onStop
+        escapePressTimestamps.removeAll(keepingCapacity: false)
+        lastHandledEscapeTimestamp = -1
 
+        updateKeyDownMonitor(enabled: allowsEscapeKey)
         rebuildPanels()
 
         if screenObserver == nil {
@@ -44,14 +56,60 @@ final class DisplayBrightnessController {
     }
 
     func hideOverlays() {
+        updateKeyDownMonitor(enabled: false)
         if let observer = screenObserver {
             NotificationCenter.default.removeObserver(observer)
             screenObserver = nil
         }
         teardownPanels()
+        escapePressTimestamps.removeAll(keepingCapacity: false)
+        lastHandledEscapeTimestamp = -1
+        currentIconName = "display"
+        currentStatusTitle = ""
         currentUnlockHint = ""
         currentAllowsEscapeKey = false
         currentOnStop = nil
+    }
+
+    private func updateKeyDownMonitor(enabled: Bool) {
+        if let monitor = keyDownMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyDownMonitor = nil
+        }
+        guard enabled else { return }
+        // droppykit-lint: allow global-monitor: local keyDown monitor catches 5x Escape unlock in display-only cleaning mode before NSHostingView/Button swallows it; only active while overlays are visible and removed in hideOverlays().
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  self.currentAllowsEscapeKey,
+                  self.currentOnStop != nil,
+                  !self.panels.isEmpty,
+                  event.keyCode == UInt16(kVK_Escape)
+            else {
+                return event
+            }
+            if !event.isARepeat {
+                self.recordEscapePress(eventTimestamp: event.timestamp)
+            }
+            return nil
+        }
+    }
+
+    private func recordEscapePress(eventTimestamp: TimeInterval?) {
+        guard currentAllowsEscapeKey, currentOnStop != nil else { return }
+        if let eventTimestamp, eventTimestamp > 0 {
+            guard eventTimestamp != lastHandledEscapeTimestamp else { return }
+            lastHandledEscapeTimestamp = eventTimestamp
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let windowSeconds: TimeInterval = 2.0
+        escapePressTimestamps.removeAll { now - $0 > windowSeconds }
+        escapePressTimestamps.append(now)
+
+        if escapePressTimestamps.count >= 5 {
+            escapePressTimestamps.removeAll(keepingCapacity: false)
+            currentOnStop?()
+        }
     }
 
     private func teardownPanels() {
@@ -67,31 +125,40 @@ final class DisplayBrightnessController {
         teardownPanels()
 
         let screens = NSScreen.screens
-        for (index, screen) in screens.enumerated() {
+        let primaryScreen = NSScreen.main ?? screens.first
+        var primaryPanel: CleaningOverlayPanel?
+
+        for screen in screens {
             let panel = CleaningOverlayPanel(
                 contentRect: screen.frame,
                 allowsEscapeKey: currentAllowsEscapeKey,
-                onEscapeUnlock: { [weak self] in
-                    self?.currentOnStop?()
+                onEscapePress: { [weak self] eventTimestamp in
+                    self?.recordEscapePress(eventTimestamp: eventTimestamp)
                 }
             )
             panel.setFrame(screen.frame, display: true)
 
             let overlayView = CleaningOverlayView(
+                iconName: currentIconName,
+                statusTitle: currentStatusTitle,
                 unlockHint: currentUnlockHint,
-                showPrompt: index == 0,
+                showPrompt: true,
                 onStop: { [weak self] in
                     self?.currentOnStop?()
                 }
             )
             panel.contentView = NSHostingView(rootView: overlayView)
+            panel.orderFrontRegardless()
 
-            if currentAllowsEscapeKey && index == 0 {
-                panel.makeKeyAndOrderFront(nil)
-            } else {
-                panel.orderFrontRegardless()
+            if screen === primaryScreen || primaryPanel == nil {
+                primaryPanel = panel
             }
             panels.append(panel)
+        }
+
+        if currentAllowsEscapeKey, let primaryPanel {
+            NSApp.activate(ignoringOtherApps: true)
+            primaryPanel.makeKeyAndOrderFront(nil)
         }
     }
 }
@@ -99,16 +166,15 @@ final class DisplayBrightnessController {
 // droppykit-lint: allow own-window: unobtrusive borderless non-activating black cleaning overlay panels shown over each display only while display cleaning is active, covering both built-in and external monitors without private DisplayServices APIs; closed in stopCleaning() and deactivate().
 private final class CleaningOverlayPanel: NSPanel {
     private let allowsEscapeKey: Bool
-    private let onEscapeUnlock: @MainActor () -> Void
-    private var escapePressTimestamps: [UInt64] = []
+    private let onEscapePress: @MainActor (TimeInterval?) -> Void
 
     init(
         contentRect: NSRect,
         allowsEscapeKey: Bool,
-        onEscapeUnlock: @escaping @MainActor () -> Void
+        onEscapePress: @escaping @MainActor (TimeInterval?) -> Void
     ) {
         self.allowsEscapeKey = allowsEscapeKey
-        self.onEscapeUnlock = onEscapeUnlock
+        self.onEscapePress = onEscapePress
 
         super.init(
             contentRect: contentRect,
@@ -131,6 +197,20 @@ private final class CleaningOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { allowsEscapeKey }
     override var canBecomeMain: Bool { false }
 
+    override func sendEvent(_ event: NSEvent) {
+        if allowsEscapeKey,
+           event.type == .leftMouseDown || event.type == .rightMouseDown
+        {
+            if !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !isKeyWindow {
+                makeKeyAndOrderFront(nil)
+            }
+        }
+        super.sendEvent(event)
+    }
+
     override func keyDown(with event: NSEvent) {
         guard allowsEscapeKey,
               event.keyCode == UInt16(kVK_Escape),
@@ -138,20 +218,28 @@ private final class CleaningOverlayPanel: NSPanel {
         else {
             return
         }
+        onEscapePress(event.timestamp)
+    }
 
-        let now = DispatchTime.now().uptimeNanoseconds
-        let windowNs: UInt64 = 2_000_000_000
-        escapePressTimestamps.removeAll { now - $0 > windowNs }
-        escapePressTimestamps.append(now)
-
-        if escapePressTimestamps.count >= 5 {
-            escapePressTimestamps.removeAll()
-            onEscapeUnlock()
+    override func cancelOperation(_ sender: Any?) {
+        guard allowsEscapeKey else { return }
+        if let event = NSApp.currentEvent {
+            guard event.type == .keyDown,
+                  event.keyCode == UInt16(kVK_Escape),
+                  !event.isARepeat
+            else {
+                return
+            }
+            onEscapePress(event.timestamp)
+        } else {
+            onEscapePress(nil)
         }
     }
 }
 
 private struct CleaningOverlayView: View {
+    let iconName: String
+    let statusTitle: String
     let unlockHint: String
     let showPrompt: Bool
     let onStop: () -> Void
@@ -163,13 +251,14 @@ private struct CleaningOverlayView: View {
 
             if showPrompt {
                 HStack(spacing: 12) {
-                    Image(systemName: "display")
+                    Image(systemName: iconName)
                         .font(.system(size: 12, weight: .medium))
-                    Text("Display cleaning active · \(unlockHint)")
+                    Text("\(statusTitle) · \(unlockHint)")
                         .font(.system(size: 12, weight: .medium))
 
                     Button("Stop cleaning", action: onStop)
                         .buttonStyle(DroppyQuietButtonStyle(size: .small))
+                        .droppyFlatGlassControls()
                         .opacity(0.6)
                 }
                 .foregroundStyle(Color.white.opacity(0.32))

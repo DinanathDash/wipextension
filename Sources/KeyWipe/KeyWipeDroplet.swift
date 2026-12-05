@@ -1,6 +1,6 @@
 //
-//  WipextensionDroplet.swift
-//  Wipextension
+//  KeyWipeDroplet.swift
+//  KeyWipe
 //
 
 import AppKit
@@ -10,17 +10,44 @@ import SwiftUI
 
 /// The class Droppy's loader instantiates, named in the bundle's
 /// `NSPrincipalClass`. Keep it empty: it runs before the host is ready.
-@objc(WipextensionPrincipal)
-public final class WipextensionPrincipal: NSObject, DropletPrincipal {
+@objc(KeyWipePrincipal)
+public final class KeyWipePrincipal: NSObject, DropletPrincipal {
     public override init() { super.init() }
 
-    @MainActor public func makeDroplet() -> AnyObject { WipextensionDroplet() }
+    @MainActor public func makeDroplet() -> AnyObject { KeyWipeDroplet() }
 }
 
-/// Wipextension.
+/// Result of attempting to start a cleaning session.
+internal enum CleaningStartOutcome: Sendable, Equatable {
+    case started
+    case alreadyCleaning
+    case accessibilityPermissionRequired
+    case eventTapFailed
+    case cancelled
+}
+
+/// What the shelf widget confirms in place when the host refuses KeyWipe's
+/// HUD card, which it does while the shelf is open on that display.
+internal enum KeyWipeInWidgetConfirmation: Equatable, Sendable {
+    case started
+    case finished(completedNaturally: Bool)
+    case inputLockFailed
+
+    /// What VoiceOver announces in place of the HUD card's label.
+    var announcement: String {
+        switch self {
+        case .started: return "Cleaning started."
+        case .finished(let completedNaturally):
+            return completedNaturally ? "Cleaning completed. Mac unlocked." : "KeyWipe stopped. Mac unlocked."
+        case .inputLockFailed: return "Could not lock keyboard input."
+        }
+    }
+}
+
+/// KeyWipe.
 @MainActor
-public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
-    public nonisolated static let id: DropletID = "wipextension"
+public final class KeyWipeDroplet: NSObject, ObservableObject, Droplet {
+    public nonisolated static let id: DropletID = "keywipe"
 
     internal var host: DropletHost?
     private let activitySubject = CurrentValueSubject<LiveActivityState?, Never>(nil)
@@ -33,14 +60,14 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         host?.workspace.openShortcuts()
     }
 
-    public static let acknowledgementsGitLabURL = "https://gitlab.com/droppyformac1/droplets/-/blob/main/droplets/wipextension/NOTICE.md"
+    public static let acknowledgementsGitLabURL = "https://gitlab.com/droppyformac1/droplets/-/blob/main/droplets/keywipe/NOTICE.md"
 
     public func openAcknowledgements() {
-        if let legalURL = Bundle(for: WipextensionPrincipal.self).url(forResource: "Acknowledgements", withExtension: "txt", subdirectory: "Assets/Legal") {
+        if let legalURL = Bundle(for: KeyWipePrincipal.self).url(forResource: "Acknowledgements", withExtension: "txt", subdirectory: "Assets/Legal") {
             NSWorkspace.shared.open(legalURL)
-        } else if let url = Bundle(for: WipextensionPrincipal.self).url(forResource: "ACKNOWLEDGEMENTS", withExtension: "md") {
+        } else if let url = Bundle(for: KeyWipePrincipal.self).url(forResource: "ACKNOWLEDGEMENTS", withExtension: "md") {
             NSWorkspace.shared.open(url)
-        } else if let url = Bundle(for: WipextensionPrincipal.self).url(forResource: "NOTICE", withExtension: "md") {
+        } else if let url = Bundle(for: KeyWipePrincipal.self).url(forResource: "NOTICE", withExtension: "md") {
             NSWorkspace.shared.open(url)
         } else if let url = URL(string: Self.acknowledgementsGitLabURL) {
             NSWorkspace.shared.open(url)
@@ -49,10 +76,10 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
     public func playDetentFeedback() {
         host?.feedback.play(.tick)
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
     }
 
     @Published public private(set) var isCleaning: Bool = false
+    @Published public private(set) var isStarting: Bool = false
     @Published public private(set) var remainingSeconds: Int = 300
     @Published public private(set) var cleaningEndsAt: Date?
     @Published public var selectedDuration: Int = 5 {
@@ -60,28 +87,36 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             let clamped = min(max(selectedDuration, 1), 30)
             if selectedDuration != clamped { selectedDuration = clamped }
             if !isCleaning { remainingSeconds = selectedDuration * 60 }
+            guard !isLoadingPreferences else { return }
             host?.preferences.setValue(selectedDuration, forKey: "selectedDuration")
         }
     }
     @Published public var mode: CleaningMode = .keyboard {
         didSet {
-            if isCleaning && mode != oldValue {
+            if isBusy && mode != oldValue {
                 mode = oldValue
                 return
             }
+            guard !isLoadingPreferences else { return }
             host?.preferences.setValue(mode.rawValue, forKey: "cleaningMode")
         }
     }
     @Published public var includeTrackpad: Bool = false {
         didSet {
-            if isCleaning && includeTrackpad != oldValue {
+            if isBusy && includeTrackpad != oldValue {
                 includeTrackpad = oldValue
                 return
             }
+            guard !isLoadingPreferences else { return }
             host?.preferences.setValue(includeTrackpad, forKey: "includeTrackpad")
         }
     }
     @Published public private(set) var isShowingUnlockConfirmation: Bool = false
+    /// Set only when the host refused the matching HUD card, so the user still
+    /// sees that cleaning started or finished. Clears itself.
+    @Published internal private(set) var inWidgetConfirmation: KeyWipeInWidgetConfirmation?
+
+    public var isBusy: Bool { isCleaning || isStarting }
 
     public var formattedRemainingTime: String {
         let total = max(0, remainingSeconds)
@@ -102,9 +137,10 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     private var notificationObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     private var countdownTask: Task<Void, Never>?
     private var unlockConfirmationTask: Task<Void, Never>?
+    private var inWidgetConfirmationTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
-    private var startTask: Task<Void, Never>?
-    private var isStarting: Bool = false
+    private var startTask: Task<CleaningStartOutcome, Never>?
+    private var isLoadingPreferences: Bool = false
     private let shelfWidgetLayoutInvalidationSubject = PassthroughSubject<ShelfWidgetID, Never>()
 
     public var defaultToggleShortcut: DropletKeyboardShortcut {
@@ -116,8 +152,10 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
     public func activate(host: DropletHost) throws {
         self.host = host
-        host.log.info("Wipextension activated")
+        host.log.info("KeyWipe activated")
 
+        isLoadingPreferences = true
+        defer { isLoadingPreferences = false }
         let storedModeRaw = host.preferences.value(forKey: "cleaningMode", default: CleaningMode.keyboard.rawValue)
         self.mode = CleaningMode(rawValue: storedModeRaw) ?? .keyboard
         self.includeTrackpad = host.preferences.value(forKey: "includeTrackpad", default: false)
@@ -126,7 +164,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         self.remainingSeconds = self.selectedDuration * 60
 
         if host.isGranted(.globalShortcuts) {
-            host.shortcuts.register(id: "toggle", title: "Toggle Wipextension", defaultShortcut: defaultToggleShortcut) { [weak self] in
+            host.shortcuts.register(id: "toggle", title: "Toggle KeyWipe", defaultShortcut: defaultToggleShortcut) { [weak self] in
                 self?.toggleCleaning()
             }
         }
@@ -152,6 +190,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         }
         host?.shortcuts.unregister(id: "toggle")
         isShowingUnlockConfirmation = false
+        clearInWidgetConfirmation()
         activitySubject.send(nil)
         host = nil
     }
@@ -160,20 +199,22 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         let clamped = min(max(newDuration, 1), 30)
         guard clamped != selectedDuration else { return }
         selectedDuration = clamped
+        if !isBusy { clearInWidgetConfirmation() }
     }
 
     public func updateMode(_ newMode: CleaningMode) {
-        guard !isCleaning, !isStarting, newMode != mode else { return }
+        guard !isBusy, newMode != mode else { return }
         mode = newMode
+        clearInWidgetConfirmation()
     }
 
     public func updateIncludeTrackpad(_ newValue: Bool) {
-        guard !isCleaning, !isStarting, newValue != includeTrackpad else { return }
+        guard !isBusy, newValue != includeTrackpad else { return }
         includeTrackpad = newValue
     }
 
     public func toggleCleaning() {
-        if isCleaning || isStarting {
+        if isBusy {
             stopCleaning()
         } else {
             startCleaning()
@@ -181,36 +222,47 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
     }
 
     public func startCleaning() {
-        guard !isCleaning, !isStarting else { return }
+        guard !isBusy else { return }
         isStarting = true
         startTask?.cancel()
         startTask = Task { @MainActor [weak self] in
-            await self?.performStartCleaning()
+            guard let self else { return .cancelled }
+            return await self.performStartCleaning(isInteractive: true)
         }
     }
 
-    internal func startCleaningAndWait() async {
+    @discardableResult
+    internal func startCleaningAndWait(isInteractive: Bool = true) async -> CleaningStartOutcome {
         if let existingTask = startTask, isStarting {
-            await existingTask.value
-            return
+            return await existingTask.value
         }
-        guard !isCleaning, !isStarting else { return }
+        if isCleaning {
+            return .alreadyCleaning
+        }
+        guard !isStarting else { return .cancelled }
         isStarting = true
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performStartCleaning()
+        let task = Task<CleaningStartOutcome, Never> { @MainActor [weak self] in
+            guard let self else { return .cancelled }
+            return await self.performStartCleaning(isInteractive: isInteractive)
         }
         startTask = task
-        await task.value
+        return await task.value
     }
 
-    private func performStartCleaning() async {
-        guard !Task.isCancelled, isStarting, !isCleaning else {
+    private func performStartCleaning(isInteractive: Bool) async -> CleaningStartOutcome {
+        if isCleaning {
             if !Task.isCancelled {
                 isStarting = false
                 startTask = nil
             }
-            return
+            return .alreadyCleaning
+        }
+        guard !Task.isCancelled, isStarting else {
+            if !Task.isCancelled {
+                isStarting = false
+                startTask = nil
+            }
+            return .cancelled
         }
 
         permissionTask?.cancel()
@@ -218,38 +270,28 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         unlockConfirmationTask?.cancel()
         unlockConfirmationTask = nil
         isShowingUnlockConfirmation = false
+        clearInWidgetConfirmation()
 
         let totalSeconds = selectedDuration * 60
         var sessionEndsAt = Date().addingTimeInterval(TimeInterval(totalSeconds))
 
         // Display-only mode uses overlay panels and needs no Accessibility event tap.
         if mode.locksKeyboard {
-            let status = host?.permissions.status(for: .accessibility) ?? .notDetermined
+            let status = host?.permissions.status(for: .accessibility) ?? .denied
             if status != .granted {
                 isStarting = false
                 startTask = nil
-                WipextensionHUD.presentAccessibilityNeeded(host: host) { [weak self] in
-                    self?.host?.permissions.openSystemSettings(for: .accessibility)
-                }
-                permissionTask = Task { [weak self] in
-                    guard let self, !Task.isCancelled else { return }
-                    if status == .notDetermined {
-                        let granted = await self.host?.permissions.request(.accessibility) == .granted
-                        guard !Task.isCancelled else { return }
-                        if granted {
-                            await MainActor.run {
-                                guard !Task.isCancelled else { return }
-                                self.startCleaning()
-                            }
-                        }
-                    } else {
-                        await MainActor.run {
-                            guard !Task.isCancelled else { return }
-                            self.host?.permissions.openSystemSettings(for: .accessibility)
-                        }
+                if isInteractive {
+                    // Without the card (no HUD permission, or the shelf is
+                    // open), ask for Accessibility straight away.
+                    let accessibilityHUDShown = KeyWipeHUD.presentAccessibilityNeeded(host: host) { [weak self] in
+                        self?.requestAccessibilityPermission()
+                    }
+                    if !accessibilityHUDShown {
+                        requestAccessibilityPermission()
                     }
                 }
-                return
+                return .accessibilityPermissionRequired
             }
 
             let shortcut = host?.shortcuts.currentShortcut(id: "toggle")
@@ -264,7 +306,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
                         isStarting = false
                         startTask = nil
                     }
-                    return
+                    return isCleaning ? .alreadyCleaning : .cancelled
                 }
             } else {
                 hardwareSnapshot = .empty
@@ -293,14 +335,18 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
                 isStarting = false
                 startTask = nil
                 host?.log.error("Failed to create CGEventTap; aborting cleaning start.")
-                WipextensionHUD.presentTapFailed(host: host)
-                return
+                if isInteractive, !KeyWipeHUD.presentTapFailed(host: host) {
+                    showInWidgetConfirmation(.inputLockFailed, for: .seconds(4))
+                }
+                return .eventTapFailed
             }
             self.eventTapController = tapController
         }
 
         if mode.dimsDisplay {
             brightnessController.showCleaningOverlays(
+                iconName: mode.icon,
+                statusTitle: mode.overlayStatusTitle,
                 unlockHint: unlockHintText,
                 allowsEscapeKey: !mode.locksKeyboard,
                 onStop: { [weak self] in
@@ -314,22 +360,29 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         isCleaning = true
         remainingSeconds = totalSeconds
         cleaningEndsAt = sessionEndsAt
-        host?.log.info("Started Wipextension in \(self.mode.rawValue) mode for \(self.selectedDuration) minutes.")
+        host?.log.info("Started KeyWipe in \(self.mode.rawValue) mode for \(self.selectedDuration) minutes.")
 
         registerSystemSafetyObservers()
         startCountdownTask()
         publishActivity()
-        shelfWidgetLayoutInvalidationSubject.send("wipextension")
+        shelfWidgetLayoutInvalidationSubject.send("keywipe")
 
-        WipextensionHUD.presentCleaningStarted(
-            mode: mode,
-            durationMinutes: selectedDuration,
-            unlockHint: unlockHintText,
-            host: host,
-            onStop: { [weak self] in
-                self?.stopCleaning()
+        if !mode.dimsDisplay {
+            let startedHUDShown = KeyWipeHUD.presentCleaningStarted(
+                mode: mode,
+                durationMinutes: selectedDuration,
+                unlockHint: unlockHintText,
+                host: host,
+                onStop: { [weak self] in
+                    self?.stopCleaning()
+                }
+            )
+            if !startedHUDShown {
+                showInWidgetConfirmation(.started, for: .seconds(3.5))
             }
-        )
+        }
+
+        return .started
     }
 
     public func stopCleaning(completedNaturally: Bool = false) {
@@ -349,25 +402,33 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         isCleaning = false
         cleaningEndsAt = nil
         remainingSeconds = selectedDuration * 60
-        isShowingUnlockConfirmation = true
-        host?.log.info("Wipextension stopped.")
-        publishActivity()
-        shelfWidgetLayoutInvalidationSubject.send("wipextension")
+        host?.log.info("KeyWipe stopped.")
 
-        WipextensionHUD.dismissCleaningStarted(host: host)
-        WipextensionHUD.presentMacUnlocked(
+        KeyWipeHUD.dismissCleaningStarted(host: host)
+        let showsUnlockHUD = KeyWipeHUD.presentMacUnlocked(
             completedNaturally: completedNaturally,
             mode: mode,
             host: host
         )
+        isShowingUnlockConfirmation = !showsUnlockHUD
+        if showsUnlockHUD {
+            clearInWidgetConfirmation()
+        } else {
+            showInWidgetConfirmation(.finished(completedNaturally: completedNaturally), for: .seconds(3.5))
+        }
+        publishActivity()
+        shelfWidgetLayoutInvalidationSubject.send("keywipe")
 
         unlockConfirmationTask?.cancel()
-        unlockConfirmationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard let self, !Task.isCancelled else { return }
-            if !self.isCleaning && self.isShowingUnlockConfirmation {
-                self.isShowingUnlockConfirmation = false
-                self.publishActivity()
+        unlockConfirmationTask = nil
+        if !showsUnlockHUD {
+            unlockConfirmationTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard let self, !Task.isCancelled else { return }
+                if !self.isCleaning && self.isShowingUnlockConfirmation {
+                    self.isShowingUnlockConfirmation = false
+                    self.publishActivity()
+                }
             }
         }
     }
@@ -381,7 +442,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             workspaceCenter,
             workspaceCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.host?.log.info("System is sleeping, automatically disabling Wipextension.")
+                    self?.host?.log.info("System is sleeping, automatically disabling KeyWipe.")
                     self?.stopCleaning()
                 }
             }
@@ -390,7 +451,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             workspaceCenter,
             workspaceCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.host?.log.info("Screens slept, automatically disabling Wipextension.")
+                    self?.host?.log.info("Screens slept, automatically disabling KeyWipe.")
                     self?.stopCleaning()
                 }
             }
@@ -399,7 +460,7 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
             distributedCenter,
             distributedCenter.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.host?.log.info("Screen locked, automatically disabling Wipextension.")
+                    self?.host?.log.info("Screen locked, automatically disabling KeyWipe.")
                     self?.stopCleaning()
                 }
             }
@@ -435,6 +496,31 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
         }
     }
 
+    private func requestAccessibilityPermission() {
+        permissionTask?.cancel()
+        permissionTask = Task { @MainActor [weak self] in
+            _ = await self?.host?.permissions.request(.accessibility)
+        }
+    }
+
+    private func showInWidgetConfirmation(_ confirmation: KeyWipeInWidgetConfirmation, for duration: Duration) {
+        inWidgetConfirmationTask?.cancel()
+        inWidgetConfirmation = confirmation
+        AccessibilityNotification.Announcement(confirmation.announcement).post()
+        inWidgetConfirmationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard let self, !Task.isCancelled else { return }
+            self.inWidgetConfirmation = nil
+            self.inWidgetConfirmationTask = nil
+        }
+    }
+
+    private func clearInWidgetConfirmation() {
+        inWidgetConfirmationTask?.cancel()
+        inWidgetConfirmationTask = nil
+        inWidgetConfirmation = nil
+    }
+
     private func publishActivity() {
         if isCleaning {
             activitySubject.send(
@@ -449,12 +535,12 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
                     isInteractive: false,
                     joinsPersistentActivitySet: true,
                     compactPresentation: CompactLiveActivityPresentationMetadata(
-                        id: "wipextension",
+                        id: "keywipe",
                         accessibilityLabel: "Cleaning in progress",
                         accessibilityValue: formattedRemainingTime,
                         preferredWidth: 84
                     ),
-                    expandedWidgetID: "wipextension"
+                    expandedWidgetID: "keywipe"
                 )
             )
         } else if isShowingUnlockConfirmation {
@@ -467,12 +553,12 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
                     isInteractive: false,
                     joinsPersistentActivitySet: true,
                     compactPresentation: CompactLiveActivityPresentationMetadata(
-                        id: "wipextension-unlocked",
+                        id: "keywipe-unlocked",
                         accessibilityLabel: "Cleaning unlocked",
                         accessibilityValue: "Unlocked",
                         preferredWidth: 74
                     ),
-                    expandedWidgetID: "wipextension"
+                    expandedWidgetID: "keywipe"
                 )
             )
         } else {
@@ -483,12 +569,12 @@ public final class WipextensionDroplet: NSObject, ObservableObject, Droplet {
 
 // MARK: - Shelf widget
 
-extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutProviding {
+extension KeyWipeDroplet: ShelfWidgetCompositionProviding, ShelfWidgetDynamicLayoutProviding {
     public var widgetDescriptors: [ShelfWidgetDescriptor] {
         [
             ShelfWidgetDescriptor(
-                id: "wipextension",
-                title: "Wipextension",
+                id: "keywipe",
+                title: "KeyWipe",
                 systemImage: "sparkles",
                 layoutTraits: layoutTraits(forCleaning: isCleaning)
             )
@@ -496,7 +582,7 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
     }
 
     public func currentLayoutTraits(for id: ShelfWidgetID) -> ShelfWidgetLayoutTraits? {
-        guard id == "wipextension" else { return nil }
+        guard id == "keywipe" else { return nil }
         return layoutTraits(forCleaning: isCleaning)
     }
 
@@ -505,17 +591,26 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
     }
 
     private func layoutTraits(forCleaning cleaning: Bool) -> ShelfWidgetLayoutTraits {
-        ShelfWidgetLayoutTraits(
-            single: ShelfWidgetModeSize(
-                width: 350,
-                contentHeight: cleaning ? WipextensionWidget.runningSoloContentHeight : WipextensionWidget.idleSoloContentHeight
-            ),
-            split: ShelfWidgetModeSize(width: 175, contentHeight: WipextensionWidget.idleSplitContentHeight)
+        let singleSize: ShelfWidgetModeSize = cleaning
+            ? ShelfWidgetModeSize(width: 373, contentHeight: KeyWipeWidget.runningSoloContentHeight)
+            : ShelfWidgetModeSize(
+                width: 373,
+                height: .fitting(
+                    range: KeyWipeWidget.idleSoloUnwrappedContentHeight...KeyWipeWidget.idleSoloWrappedContentHeight
+                )
+            )
+        return ShelfWidgetLayoutTraits(
+            single: singleSize,
+            split: ShelfWidgetModeSize(width: 175, contentHeight: KeyWipeWidget.idleSplitContentHeight),
+            header: ShelfWidgetHeaderTraits(
+                height: cleaning ? 40 : 28,
+                besideExtent: DroppyWidgetMetrics.wrapMinimumBandWidth
+            )
         )
     }
 
-    public func makeWidgetView(_ id: ShelfWidgetID, context: ShelfWidgetContext) -> AnyView {
-        AnyView(WipextensionWidget(droplet: self, context: context))
+    public func makeWidgetContent(_ id: ShelfWidgetID, layout: ShelfWidgetLayout) -> AnyView {
+        AnyView(KeyWipeWidget(droplet: self, layout: layout))
     }
 
     public func makeWidgetSettingsPopover(_ id: ShelfWidgetID) -> AnyView? { nil }
@@ -523,7 +618,7 @@ extension WipextensionDroplet: ShelfWidgetProviding, ShelfWidgetDynamicLayoutPro
 
 // MARK: - Live activity
 
-extension WipextensionDroplet: LiveActivityProviding {
+extension KeyWipeDroplet: LiveActivityProviding {
     public var liveActivityState: AnyPublisher<LiveActivityState?, Never> {
         activitySubject.eraseToAnyPublisher()
     }
@@ -533,11 +628,11 @@ extension WipextensionDroplet: LiveActivityProviding {
     }
 
     public func makeCompactLeading(context: CompactLiveActivityContext) -> AnyView {
-        AnyView(WipextensionCompactLeading(droplet: self, context: context))
+        AnyView(KeyWipeCompactLeading(droplet: self, context: context))
     }
 
     public func makeCompactTrailing(context: CompactLiveActivityContext) -> AnyView {
-        AnyView(WipextensionCompactTrailing(droplet: self, context: context))
+        AnyView(KeyWipeCompactTrailing(droplet: self, context: context))
     }
 
     public func makeExpanded(context: LiveActivityContext) -> AnyView {
@@ -545,14 +640,18 @@ extension WipextensionDroplet: LiveActivityProviding {
     }
 
     public func makeCompanionCompact(context: CompactLiveActivityContext) -> AnyView {
-        AnyView(WipextensionCompanionCompact(droplet: self, context: context))
+        AnyView(KeyWipeCompanionCompact(droplet: self, context: context))
     }
 }
 
+// MARK: - HUD
+
+extension KeyWipeDroplet: HUDPresenting {}
+
 // MARK: - Settings
 
-extension WipextensionDroplet: SettingsPaneProviding {
+extension KeyWipeDroplet: SettingsPaneProviding {
     public func makeSettingsPane(context: SettingsPaneContext) -> AnyView {
-        AnyView(WipextensionSettingsView(droplet: self))
+        AnyView(KeyWipeSettingsView(droplet: self))
     }
 }

@@ -1,5 +1,5 @@
-Wipextension Acknowledgements
-=========================
+KeyWipe Acknowledgements
+========================
 
 Stay Awake Design Language:
 The minute tape scrubber adapts the style, velocity model, and design language of Droppy's Stay Awake timer, provided by Jordy Spruit with permission.
@@ -8,5 +8,5 @@ Droppy & Stay Awake:
 Author: Jordy Spruit
 Website: https://getdroppy.app
 
-Wipextension is licensed under the MIT License.
+KeyWipe is licensed under the MIT License.
 Copyright (c) 2026 Dinanath Dash
